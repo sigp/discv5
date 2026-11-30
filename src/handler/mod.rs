@@ -68,7 +68,7 @@ use crate::metrics::METRICS;
 use crate::{lru_time_cache::LruTimeCache, socket::ListenConfig};
 use active_requests::ActiveRequests;
 use request_call::RequestCall;
-use session::Session;
+use session::{ChallengeError, Session};
 
 // The time interval to check banned peer timeouts and unban peers when the timeout has elapsed (in
 // seconds).
@@ -852,7 +852,7 @@ impl Handler {
             "Received an Authentication header message",
         );
 
-        if let Some(challenge) = self.active_challenges.remove(&node_address) {
+        if let Some(challenge) = self.active_challenges.get(&node_address) {
             match Session::establish_from_challenge(
                 self.key.clone(),
                 &self.node_id,
@@ -863,7 +863,8 @@ impl Handler {
                 enr_record,
             ) {
                 Ok((session, enr)) => {
-                    // Remove the expected response for the challenge.
+                    // Remove the active challenge and its expected response entry.
+                    self.active_challenges.remove(&node_address);
                     self.remove_expected_response(node_address.socket_addr);
                     // Receiving an AuthResponse must give us an up-to-date view of the node ENR.
                     // Verify the ENR is valid
@@ -916,19 +917,21 @@ impl Handler {
                     )
                     .await;
                 }
-                Err(Error::InvalidChallengeSignature(challenge)) => {
+                Err(ChallengeError::InvalidSignature) => {
                     warn!(
                         %node_address,
                         "Authentication header contained invalid signature. Ignoring packet from node",
                     );
-                    // insert back the challenge
-                    self.active_challenges.insert(node_address, *challenge);
+                    // Keep the existing challenge in place without resetting its expiry timer.
                 }
-                Err(e) => {
+                Err(ChallengeError::Other(e)) => {
                     warn!(
                         error = ?e,
                         "Invalid Authentication header. Dropping session",
                     );
+                    // Remove the dropped challenge and its expected response entry.
+                    self.active_challenges.remove(&node_address);
+                    self.remove_expected_response(node_address.socket_addr);
                     self.fail_session(&node_address, RequestError::InvalidRemotePacket, true)
                         .await;
                 }
