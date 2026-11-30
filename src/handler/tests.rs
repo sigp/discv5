@@ -1087,3 +1087,119 @@ async fn test_send_pending_request() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_failed_handshake_removes_expected_response() {
+    init();
+
+    let ip = Ipv4Addr::LOCALHOST;
+    let key = CombinedKey::generate_secp256k1();
+    let local_enr = Enr::builder().ip4(ip).udp4(0).build(&key).unwrap();
+    let config = ConfigBuilder::new(ListenConfig::Ipv4 { ip, port: 0 })
+        .enable_packet_filter()
+        .build();
+    let (_exit, _send, _recv, mut handler) = build_handler(local_enr, key, config).await;
+
+    let remote_key = CombinedKey::generate_secp256k1();
+    let remote_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(5010)
+        .build(&remote_key)
+        .unwrap();
+    let node_address = NodeAddress {
+        socket_addr: (ip, 5010).into(),
+        node_id: remote_enr.node_id(),
+    };
+
+    handler
+        .send_challenge(WhoAreYouRef(node_address.clone(), [0u8; 12]), None)
+        .await;
+    assert_eq!(handler.active_challenges.len(), 1);
+    assert_eq!(
+        handler
+            .filter_expected_responses
+            .read()
+            .get(&node_address.socket_addr),
+        Some(&1)
+    );
+
+    // Handshake with no ENR on either side fails with SessionNotEstablished.
+    handler
+        .handle_auth_message(node_address.clone(), [0u8; 12], &[], &[], None, &[], &[])
+        .await;
+
+    assert!(handler.active_challenges.is_empty());
+    assert!(handler.filter_expected_responses.read().is_empty());
+}
+
+#[tokio::test]
+async fn test_invalid_challenge_signature_does_not_reset_expiry() {
+    init();
+
+    let ip = Ipv4Addr::LOCALHOST;
+    let key = CombinedKey::generate_secp256k1();
+    let local_enr = Enr::builder().ip4(ip).udp4(0).build(&key).unwrap();
+    let config = ConfigBuilder::new(ListenConfig::Ipv4 { ip, port: 0 })
+        .request_timeout(Duration::from_millis(200))
+        .enable_packet_filter()
+        .build();
+    let (_exit, _send, _recv, mut handler) = build_handler(local_enr, key, config).await;
+
+    let remote_key = CombinedKey::generate_secp256k1();
+    let remote_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(5011)
+        .build(&remote_key)
+        .unwrap();
+    let node_address = NodeAddress {
+        socket_addr: (ip, 5011).into(),
+        node_id: remote_enr.node_id(),
+    };
+
+    handler
+        .send_challenge(WhoAreYouRef(node_address.clone(), [0u8; 12]), None)
+        .await;
+    assert_eq!(handler.active_challenges.len(), 1);
+    assert_eq!(
+        handler
+            .filter_expected_responses
+            .read()
+            .get(&node_address.socket_addr),
+        Some(&1)
+    );
+
+    // Repeated invalid-signature handshakes must not reset the challenge timeout.
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.tick().await;
+    let deadline = sleep(Duration::from_millis(600));
+    tokio::pin!(deadline);
+
+    let expired = loop {
+        tokio::select! {
+            Some(Ok((expired_addr, _))) = handler.active_challenges.next() => {
+                handler.remove_expected_response(expired_addr.socket_addr);
+                break true;
+            }
+            _ = tick.tick() => {
+                handler
+                    .handle_auth_message(
+                        node_address.clone(),
+                        [0u8; 12],
+                        &[0u8; 64],
+                        &[0u8; 33],
+                        Some(remote_enr.clone()),
+                        &[],
+                        &[],
+                    )
+                    .await;
+            }
+            _ = &mut deadline => {
+                break false;
+            }
+        }
+    };
+
+    assert!(expired, "challenge expiry was reset by invalid signatures");
+    assert!(handler.active_challenges.is_empty());
+    assert!(handler.filter_expected_responses.read().is_empty());
+}
