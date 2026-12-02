@@ -164,6 +164,18 @@ impl Session {
                     return Err(Error::SessionNotEstablished);
                 }
             };
+            // The record we adopt must belong to the node the handshake is for: its node id
+            // has to equal the source id of the packet. Otherwise a peer could complete a
+            // handshake carrying a (validly signed) ENR for a different node, which we would
+            // then treat as that node. See discv5-theory, handshake step 4.
+            if enr.node_id() != *remote_id {
+                warn!(
+                    node = %remote_id,
+                    enr_node = %enr.node_id(),
+                    "Handshake ENR node id does not match the source node id. Rejecting handshake",
+                );
+                return Err(Error::InvalidEnr);
+            }
             enr.public_key()
         };
 
@@ -266,5 +278,93 @@ impl Session {
         let session = Session::new(keys);
 
         Ok((packet, session))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Build an ENR for a freshly generated secp256k1 key.
+    fn random_enr() -> (CombinedKey, Enr) {
+        let key = CombinedKey::generate_secp256k1();
+        let enr = Enr::builder()
+            .ip("127.0.0.1".parse().unwrap())
+            .udp4(9000)
+            .build(&key)
+            .unwrap();
+        (key, enr)
+    }
+
+    // Build a WHOAREYOU challenge, optionally carrying a known ENR for the remote node.
+    fn build_challenge(remote_enr: Option<Enr>) -> Challenge {
+        let enr_seq = remote_enr.as_ref().map_or(0, |enr| enr.seq());
+        let packet = Packet::new_whoareyou(
+            [0u8; MESSAGE_NONCE_LENGTH],
+            rand::random(),
+            ProtocolIdentity::default(),
+            enr_seq,
+        );
+        let data =
+            ChallengeData::try_from(packet.authenticated_data().as_slice()).expect("63 bytes");
+        Challenge {
+            packet,
+            data,
+            remote_enr,
+        }
+    }
+
+    // A handshake for a given source node id that carries a higher-seq ENR belonging to a
+    // different node id must be rejected: we neither adopt its key nor drop the known entry.
+    // The node-id check runs before signature verification, so a placeholder signature reaches
+    // it. Without the check the record would be adopted and the honest node later evicted.
+    #[test]
+    fn rejects_handshake_enr_with_mismatched_node_id() {
+        let (local_key, local_enr) = random_enr();
+        // The honest node the handshake claims to be for, already in our table.
+        let (_target_key, target_enr) = random_enr();
+        // An unrelated node completing the handshake with its own validly signed ENR.
+        let (attacker_key, mut attacker_enr) = random_enr();
+        // Give the attacker record a higher sequence number so the adoption logic prefers it.
+        attacker_enr
+            .set_seq(target_enr.seq() + 1, &attacker_key)
+            .unwrap();
+
+        let result = Session::establish_from_challenge(
+            Arc::new(RwLock::new(local_key)),
+            &local_enr.node_id(),
+            &target_enr.node_id(),
+            build_challenge(Some(target_enr)),
+            &[0u8; 64],
+            &[0u8; 33],
+            Some(attacker_enr),
+        );
+
+        assert!(matches!(result, Err(Error::InvalidEnr)));
+    }
+
+    // A handshake that carries a higher-seq ENR for the source id itself is a legitimate record
+    // update: it passes the node-id check and fails only later, on the placeholder signature.
+    // This guards the check against rejecting honest updates.
+    #[test]
+    fn accepts_matching_node_id_and_fails_later_on_signature() {
+        let (local_key, local_enr) = random_enr();
+        let (target_key, target_enr) = random_enr();
+        let mut updated_enr = target_enr.clone();
+        updated_enr
+            .set_seq(target_enr.seq() + 1, &target_key)
+            .unwrap();
+
+        let result = Session::establish_from_challenge(
+            Arc::new(RwLock::new(local_key)),
+            &local_enr.node_id(),
+            &target_enr.node_id(),
+            build_challenge(Some(target_enr)),
+            &[0u8; 64],
+            &[0u8; 33],
+            Some(updated_enr),
+        );
+
+        assert!(matches!(result, Err(Error::InvalidChallengeSignature(_))));
     }
 }
