@@ -374,7 +374,7 @@ impl Service {
                 }
                 Some(event) = self.handler_recv.recv() => {
                     match event {
-                        HandlerOut::Established(enr, socket_addr, direction) => {
+                        HandlerOut::Established { enr, socket_addr, direction, peer_initiated: _ } => {
                             self.inject_session_established(enr.clone(), &socket_addr, direction);
                             self.send_event(Event::SessionEstablished(enr, socket_addr));
                         }
