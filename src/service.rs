@@ -374,8 +374,8 @@ impl Service {
                 }
                 Some(event) = self.handler_recv.recv() => {
                     match event {
-                        HandlerOut::Established { enr, socket_addr, direction, peer_initiated: _ } => {
-                            self.inject_session_established(enr.clone(), &socket_addr, direction);
+                        HandlerOut::Established { enr, socket_addr, direction, peer_initiated } => {
+                            self.inject_session_established(enr.clone(), &socket_addr, direction, peer_initiated);
                             self.send_event(Event::SessionEstablished(enr, socket_addr));
                         }
                         HandlerOut::Request(node_address, request) => {
@@ -1470,11 +1470,17 @@ impl Service {
         enr: Enr,
         socket: &SocketAddr,
         connection_direction: ConnectionDirection,
+        peer_initiated: bool,
     ) {
-        // Inform the connectivity state that an incoming peer has connected to us. This could
+        // Inform the connectivity state that a peer has initiated a session with us. This could
         // establish that our externally advertised address is contactable.
-        if matches!(connection_direction, ConnectionDirection::Incoming) {
-            self.connectivity_state.received_incoming_connection(socket);
+        //
+        // We do not use `connection_direction` here. An `Incoming` session can also come from a
+        // peer answering one of our own requests with a WHOAREYOU, which only shows that outbound
+        // traffic works.
+        if peer_initiated {
+            self.connectivity_state
+                .received_peer_initiated_session(socket);
         }
 
         // Ignore sessions with non-contactable ENRs

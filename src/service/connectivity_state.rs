@@ -113,10 +113,11 @@ impl ConnectivityState {
         }
     }
 
-    // We have received an incoming connection. If we were awaiting for a connection, we remove the
-    // expiry timer and we are done. The ENR will remain advertised and new votes will still count
-    // to potentially change the IP address if a legitimate change occurs.
-    pub fn received_incoming_connection(&mut self, socket: &SocketAddr) {
+    // A peer has initiated a session with us, i.e. it sent the first packet of the handshake. If
+    // we were awaiting incoming connections, we count it. Once enough have been counted, we remove
+    // the expiry timer and we are done. The ENR will remain advertised and new votes will still
+    // count to potentially change the IP address if a legitimate change occurs.
+    pub fn received_peer_initiated_session(&mut self, socket: &SocketAddr) {
         match socket {
             SocketAddr::V4(_) => {
                 if self.ipv4_incoming_wait_time.is_none() {
