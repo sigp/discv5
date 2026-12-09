@@ -298,12 +298,24 @@ async fn test_connection_direction_on_inject_session_established() {
     let dummy_socket = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 80);
     // Test that the existing connection direction is not updated.
     // Incoming
-    service.inject_session_established(enr2.clone(), &dummy_socket, ConnectionDirection::Incoming);
+    service.inject_session_established(
+        enr2.clone(),
+        &dummy_socket,
+        ConnectionDirection::Incoming,
+        // `peer_initiated` only affects the connectivity state, which this test does not check.
+        false,
+    );
     let status = service.kbuckets.read().iter_ref().next().unwrap().status;
     assert!(status.is_connected());
     assert_eq!(ConnectionDirection::Incoming, status.direction);
 
-    service.inject_session_established(enr2.clone(), &dummy_socket, ConnectionDirection::Outgoing);
+    service.inject_session_established(
+        enr2.clone(),
+        &dummy_socket,
+        ConnectionDirection::Outgoing,
+        // `peer_initiated` only affects the connectivity state, which this test does not check.
+        false,
+    );
     let status = service.kbuckets.read().iter_ref().next().unwrap().status;
     assert!(status.is_connected());
     assert_eq!(ConnectionDirection::Incoming, status.direction);
@@ -315,7 +327,13 @@ async fn test_connection_direction_on_inject_session_established() {
         Some(ConnectionDirection::Outgoing),
     );
     assert!(matches!(result, UpdateResult::Updated));
-    service.inject_session_established(enr2.clone(), &dummy_socket, ConnectionDirection::Incoming);
+    service.inject_session_established(
+        enr2.clone(),
+        &dummy_socket,
+        ConnectionDirection::Incoming,
+        // `peer_initiated` only affects the connectivity state, which this test does not check.
+        false,
+    );
     let status = service.kbuckets.read().iter_ref().next().unwrap().status;
     assert!(status.is_connected());
     assert_eq!(ConnectionDirection::Outgoing, status.direction);
@@ -501,7 +519,7 @@ async fn test_ipv6_update_amongst_ipv4_dominated_network() {
             .unwrap();
 
         let direction = random_connection_direction();
-        service.inject_session_established(enr.clone(), &dummy_socket, direction);
+        service.inject_session_established(enr.clone(), &dummy_socket, direction, false);
     }
 
     // Attempt to add 10 IPv6 nodes and expect that we attempt to send 10 PING's to IPv6 nodes.
@@ -515,7 +533,7 @@ async fn test_ipv6_update_amongst_ipv4_dominated_network() {
             .unwrap();
 
         let direction = ConnectionDirection::Outgoing;
-        service.inject_session_established(enr.clone(), &dummy_socket, direction);
+        service.inject_session_established(enr.clone(), &dummy_socket, direction, false);
     }
 
     // Collect all the messages to the handler and count the PING requests for ENR v6 addresses.
@@ -560,7 +578,7 @@ async fn test_connectivity_metrics_updated_on_incoming_connections() {
     let ipv4_socket: SocketAddr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
 
     // Simulate an ENR socket update to start the auto-NAT timer. Without this,
-    // received_incoming_connection() returns early because the wait timer is None.
+    // received_peer_initiated_session() returns early because the wait timer is None.
     service.connectivity_state.enr_socket_update(&ipv4_socket);
 
     // Inject incoming connections. Two are required to reach
@@ -576,11 +594,13 @@ async fn test_connectivity_metrics_updated_on_incoming_connections() {
         peer_enr.clone(),
         &ipv4_socket,
         ConnectionDirection::Incoming,
+        true,
     );
     service.inject_session_established(
         peer_enr.clone(),
         &ipv4_socket,
         ConnectionDirection::Incoming,
+        true,
     );
 
     // ipv4_contactable should now be true.
@@ -635,11 +655,13 @@ async fn test_connectivity_metrics_updated_on_incoming_connections_ipv6() {
         peer_enr.clone(),
         &ipv6_socket,
         ConnectionDirection::Incoming,
+        true,
     );
     service.inject_session_established(
         peer_enr.clone(),
         &ipv6_socket,
         ConnectionDirection::Incoming,
+        true,
     );
 
     // ipv6_contactable should now be true.

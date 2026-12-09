@@ -114,7 +114,23 @@ pub enum HandlerOut {
     /// A session is only considered established once we have received a signed ENR from the
     /// node and either the observed `SocketAddr` matches the one declared in the ENR or the
     /// ENR declares no `SocketAddr`.
-    Established(Enr, SocketAddr, ConnectionDirection),
+    Established {
+        enr: Enr,
+        socket_addr: SocketAddr,
+        direction: ConnectionDirection,
+        /// Whether the peer sent the first packet of the handshake that established this
+        /// session, i.e. we sent the WHOAREYOU and the peer completed the handshake.
+        ///
+        /// The service uses this to decide whether the session counts as evidence that our
+        /// advertised address is contactable. Only sessions where the peer sent the first
+        /// packet are counted.
+        ///
+        /// This is not the same as `direction`. A session is also `Incoming` when a peer
+        /// answers one of our requests on an existing session with a WHOAREYOU. That
+        /// WHOAREYOU is a reply to a packet we sent, so it does not show that the peer can
+        /// reach us unsolicited.
+        peer_initiated: bool,
+    },
 
     /// A Request has been received from a node on the network.
     Request(NodeAddress, Box<Request>),
@@ -766,11 +782,14 @@ impl Handler {
 
                 // Notify the application that the session has been established
                 self.service_send
-                    .send(HandlerOut::Established(
+                    .send(HandlerOut::Established {
                         enr,
-                        node_address.socket_addr,
-                        connection_direction,
-                    ))
+                        socket_addr: node_address.socket_addr,
+                        direction: connection_direction,
+                        // A WHOAREYOU is always a reply to a packet we sent, so the peer did not
+                        // initiate this session, regardless of the connection direction above.
+                        peer_initiated: false,
+                    })
                     .await
                     .unwrap_or_else(|e| warn!(error = %e, "Error with sending channel"));
             }
@@ -874,11 +893,12 @@ impl Handler {
                         // This occurs when a node established a connection with us.
                         if let Err(e) = self
                             .service_send
-                            .send(HandlerOut::Established(
+                            .send(HandlerOut::Established {
                                 enr,
-                                node_address.socket_addr,
-                                ConnectionDirection::Incoming,
-                            ))
+                                socket_addr: node_address.socket_addr,
+                                direction: ConnectionDirection::Incoming,
+                                peer_initiated: true,
+                            })
                             .await
                         {
                             warn!(error = %e, "Failed to inform of established session")
@@ -1123,11 +1143,12 @@ impl Handler {
                                         // connection, so this is an outgoing connection.
                                         if let Err(e) = self
                                             .service_send
-                                            .send(HandlerOut::Established(
+                                            .send(HandlerOut::Established {
                                                 enr,
-                                                node_address.socket_addr,
-                                                ConnectionDirection::Outgoing,
-                                            ))
+                                                socket_addr: node_address.socket_addr,
+                                                direction: ConnectionDirection::Outgoing,
+                                                peer_initiated: false,
+                                            })
                                             .await
                                         {
                                             warn!(error = %e, "Failed to inform established outgoing connection")
