@@ -16,7 +16,7 @@ Status]][Crates Link]
 
 # Overview
 
-This is a rust implementation of the [Discovery v5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md)
+This is a rust implementation of the [Discovery v5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md)
 peer discovery protocol.
 
 Discovery v5 is a protocol designed for encrypted peer discovery. Each peer/node on the network is
