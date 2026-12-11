@@ -651,3 +651,157 @@ async fn test_connectivity_metrics_updated_on_incoming_connections_ipv6() {
     // Clean up to avoid affecting other tests.
     METRICS.ipv6_contactable.store(false, Ordering::Relaxed);
 }
+
+/// A service listening on `port`, a peer at `peer_ip` and `count` records for the peer to
+/// answer with.
+async fn designated_setup(
+    port: u16,
+    peer_ip: Ipv4Addr,
+    count: usize,
+) -> (Service, NodeContact, Vec<Enr>) {
+    init();
+    let mut keypairs = generate_deterministic_keypair(count + 2, 1652);
+
+    let service = {
+        let enr_key = keypairs.pop().unwrap();
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(port)
+            .build(&enr_key)
+            .unwrap();
+        build_service(
+            Arc::new(RwLock::new(enr)),
+            Arc::new(RwLock::new(enr_key)),
+            false,
+        )
+        .await
+    };
+
+    let contact: NodeContact = Enr::builder()
+        .ip4(peer_ip)
+        .udp4(10006)
+        .build(&keypairs.remove(0))
+        .unwrap()
+        .into();
+    let records = keypairs
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            Enr::builder()
+                .ip4(Ipv4Addr::LOCALHOST)
+                .udp4(10007 + i as u16)
+                .build(key)
+                .unwrap()
+        })
+        .collect();
+    (service, contact, records)
+}
+
+/// The distances from `contact` to `records`, sorted and without duplicates.
+fn distances_to(contact: &NodeContact, records: &[Enr]) -> Vec<u64> {
+    let key: kbucket::Key<NodeId> = contact.node_id().into();
+    let mut distances: Vec<u64> = records
+        .iter()
+        .map(|enr| key.log2_distance(&enr.node_id().into()).unwrap())
+        .collect();
+    distances.sort_unstable();
+    distances.dedup();
+    distances
+}
+
+/// Inserts a FINDNODE request made of `contact` alone, as `find_node_designated_peer` does.
+fn designated_request(
+    service: &mut Service,
+    contact: &NodeContact,
+    distances: Vec<u64>,
+) -> oneshot::Receiver<Result<Vec<Enr>, RequestError>> {
+    let (callback, receiver) = oneshot::channel();
+    service.active_requests.insert(
+        RequestId(vec![1]),
+        ActiveRequest {
+            contact: contact.clone(),
+            request_body: RequestBody::FindNode { distances },
+            query_id: None,
+            callback: Some(CallbackResponse::Nodes(callback)),
+        },
+    );
+    receiver
+}
+
+fn nodes_response(total: u64, nodes: Vec<Enr>) -> Response {
+    Response {
+        id: RequestId(vec![1]),
+        body: ResponseBody::Nodes { total, nodes },
+    }
+}
+
+#[tokio::test]
+async fn test_designated_find_node_collects_every_nodes_response() {
+    let (mut service, contact, records) = designated_setup(10205, Ipv4Addr::LOCALHOST, 3).await;
+    let distances = distances_to(&contact, &records);
+    let mut receiver = designated_request(&mut service, &contact, distances);
+
+    // The peer answers in three NODES packets, one record each.
+    for (i, record) in records.iter().enumerate() {
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the call resolved after {i} of 3 responses"
+        );
+        service.handle_rpc_response(
+            contact.node_address(),
+            nodes_response(3, vec![record.clone()]),
+        );
+    }
+
+    let mut received = receiver.try_recv().unwrap().unwrap();
+    received.sort_by_key(|enr| enr.node_id().raw());
+    let mut expected = records;
+    expected.sort_by_key(|enr| enr.node_id().raw());
+    assert_eq!(received, expected);
+    assert!(service.active_requests.is_empty());
+    assert!(service.active_nodes_responses.is_empty());
+}
+
+#[tokio::test]
+async fn test_designated_find_node_returns_partial_results_on_failure() {
+    let (mut service, contact, records) = designated_setup(10305, Ipv4Addr::LOCALHOST, 2).await;
+    let distances = distances_to(&contact, &records);
+    let mut receiver = designated_request(&mut service, &contact, distances);
+
+    service.handle_rpc_response(
+        contact.node_address(),
+        nodes_response(2, vec![records[0].clone()]),
+    );
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    service.rpc_failure(RequestId(vec![1]), RequestError::Timeout);
+
+    assert_eq!(
+        receiver.try_recv().unwrap().unwrap(),
+        vec![records[0].clone()]
+    );
+    assert!(service.active_requests.is_empty());
+    assert!(service.active_nodes_responses.is_empty());
+}
+
+#[tokio::test]
+async fn test_designated_find_node_drops_records_of_unrequested_distances() {
+    // A peer that sends unsolicited distances is banned, and a ban covers its IP, so this one
+    // is not on the loopback address other tests use.
+    let (mut service, contact, records) =
+        designated_setup(10405, Ipv4Addr::new(192, 0, 2, 1), 2).await;
+    let present = distances_to(&contact, &records);
+    let absent = (1..=256)
+        .find(|distance| !present.contains(distance))
+        .unwrap();
+    let mut receiver = designated_request(&mut service, &contact, vec![absent]);
+
+    service.handle_rpc_response(contact.node_address(), nodes_response(1, records));
+
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), Vec::<Enr>::new());
+}
