@@ -551,10 +551,10 @@ async fn test_ipv6_update_amongst_ipv4_dominated_network() {
     assert_eq!(v6_pings, 10)
 }
 
-// Tests that METRICS.ipv4_contactable is set to true once enough incoming connections are received
-// during an active auto-NAT listen window.
+// Tests that METRICS.ipv4_contactable is set to true once enough peer-initiated sessions are
+// established during an active auto-NAT listen window.
 #[tokio::test]
-async fn test_connectivity_metrics_updated_on_incoming_connections() {
+async fn test_connectivity_metrics_updated_on_peer_initiated_sessions() {
     init();
 
     // Ensure a clean state for the global METRICS.
@@ -603,6 +603,10 @@ async fn test_connectivity_metrics_updated_on_incoming_connections() {
         true,
     );
 
+    // Both sessions were counted, and reaching the required number removed the wait timer.
+    assert_eq!(service.connectivity_state.get_ipv4_incoming_count(), 2);
+    assert!(service.connectivity_state.ipv4_incoming_wait_time_is_none());
+
     // ipv4_contactable should now be true.
     assert!(
         METRICS.ipv4_contactable.load(Ordering::Relaxed),
@@ -611,6 +615,65 @@ async fn test_connectivity_metrics_updated_on_incoming_connections() {
 
     // Clean up to avoid affecting other tests.
     METRICS.ipv4_contactable.store(false, Ordering::Relaxed);
+}
+
+// Tests that sessions we initiated ourselves are not counted by the connectivity check, even when
+// their direction is `Incoming`.
+//
+// Such a session is established when a peer answers one of our requests with a WHOAREYOU. The
+// WHOAREYOU is a reply to a packet we sent, so it does not show that the peer can reach us
+// unsolicited.
+#[tokio::test]
+async fn test_self_initiated_sessions_not_counted_for_connectivity() {
+    init();
+
+    let enr_key = CombinedKey::generate_secp256k1();
+    let ip = Ipv4Addr::LOCALHOST;
+    let enr = Enr::builder()
+        .ip4(ip)
+        .udp4(DEFAULT_UDP_PORT)
+        .build(&enr_key)
+        .unwrap();
+
+    let mut service = build_service(
+        Arc::new(RwLock::new(enr)),
+        Arc::new(RwLock::new(enr_key)),
+        false,
+    )
+    .await;
+
+    let ipv4_socket: SocketAddr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
+
+    // Simulate an ENR socket update to start the auto-NAT timer. Without this,
+    // received_peer_initiated_session() returns early because the wait timer is None.
+    service.connectivity_state.enr_socket_update(&ipv4_socket);
+
+    // Inject two `Incoming` sessions that were not initiated by the peer. Two peer-initiated
+    // sessions would be enough to reach NUMBER_OF_INCOMING_CONNECTIONS_REQUIRED_TO_BE_VALID.
+    let peer_key = CombinedKey::generate_secp256k1();
+    let peer_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(DEFAULT_UDP_PORT)
+        .build(&peer_key)
+        .unwrap();
+
+    service.inject_session_established(
+        peer_enr.clone(),
+        &ipv4_socket,
+        ConnectionDirection::Incoming,
+        false,
+    );
+    service.inject_session_established(
+        peer_enr.clone(),
+        &ipv4_socket,
+        ConnectionDirection::Incoming,
+        false,
+    );
+
+    // Neither session was counted.
+    assert_eq!(service.connectivity_state.get_ipv4_incoming_count(), 0);
+    // The wait timer is still running, so the sessions were ignored rather than not awaited.
+    assert!(!service.connectivity_state.ipv4_incoming_wait_time_is_none());
 }
 
 // Tests that METRICS.ipv6_contactable is set to true once enough incoming connections are received

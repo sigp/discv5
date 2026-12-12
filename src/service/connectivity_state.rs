@@ -177,4 +177,14 @@ impl ConnectivityState {
             TimerFailure::V6
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn get_ipv4_incoming_count(&self) -> usize {
+        self.ipv4_incoming_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ipv4_incoming_wait_time_is_none(&self) -> bool {
+        self.ipv4_incoming_wait_time.is_none()
+    }
 }
