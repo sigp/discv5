@@ -842,8 +842,19 @@ impl Service {
 
                 let socket = SocketAddr::new(ip, port.get());
                 // Register the vote, this counts towards potentially updating the ENR for external
-                // advertisement
-                self.handle_ip_vote_from_pong(node_id, socket);
+                // advertisement.
+                //
+                // A peer can only observe us on the IP version we have contacted it on, so
+                // anything it reports about the other one is made up.
+                if socket.is_ipv4() == node_address.socket_addr.is_ipv4() {
+                    self.handle_ip_vote_from_pong(node_id, socket);
+                } else {
+                    debug!(
+                        %node_address,
+                        reported = %socket,
+                        "Ignoring PONG reporting an external address of another IP version",
+                    );
+                }
 
                 // check if we need to request a new ENR
                 if let Some(enr) = self.find_enr(&node_id) {
@@ -1389,8 +1400,13 @@ impl Service {
                         // If we are low on votes and we initiated this connection (i.e it was not
                         // forced on us) then lets get a PONG from this node.
 
+                        // The vote is for the IP version that we contact this node on.
+                        let contacted_on_ipv6 = self
+                            .ip_mode
+                            .get_contactable_addr(&enr)
+                            .is_some_and(|socket| socket.is_ipv6());
                         if direction == ConnectionDirection::Outgoing
-                            && self.require_more_ip_votes(enr.udp6_socket().is_some())
+                            && self.require_more_ip_votes(contacted_on_ipv6)
                         {
                             self.send_ping(enr, None);
                         }
