@@ -384,18 +384,14 @@ impl Message {
                     16 => {
                         let mut ip = [0u8; 16];
                         ip.copy_from_slice(&ip_bytes);
-                        let ipv6 = Ipv6Addr::from(ip);
-
-                        if ipv6.is_loopback() {
-                            // Checking if loopback address since IPv6Addr::to_ipv4 returns
-                            // IPv4 address for IPv6 loopback address.
-                            IpAddr::V6(ipv6)
-                        } else if let Some(ipv4) = ipv6.to_ipv4() {
-                            // If the ipv6 is ipv4 compatible/mapped, simply return the ipv4.
-                            IpAddr::V4(ipv4)
-                        } else {
-                            IpAddr::V6(ipv6)
-                        }
+                        // If the ipv6 is ipv4 mapped, simply return the ipv4. This is what
+                        // nodes listening on a dual-stack socket report for ipv4 peers.
+                        //
+                        // NOTE: This is intentionally not `Ipv6Addr::to_ipv4`, which additionally
+                        // converts the deprecated "ipv4 compatible" addresses (::/96). Among those
+                        // are the ipv6 loopback and unspecified addresses, which have nothing to
+                        // do with ipv4.
+                        IpAddr::V6(Ipv6Addr::from(ip)).to_canonical()
                     }
                     _ => {
                         debug!("Ping Response has incorrect byte length for IP");
@@ -717,21 +713,29 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_ping_response_ipv6_loopback() {
-        let id = RequestId(vec![1]);
-        let request = Message::Response(Response {
-            id,
-            body: ResponseBody::Pong {
-                enr_seq: 15,
-                ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-                port: 80.try_into().unwrap(),
-            },
-        });
+    fn encode_decode_ping_response_ipv6_not_mapped() {
+        // None of these are ipv4 mapped, so they must be left untouched. The last one is a
+        // deprecated "ipv4 compatible" address.
+        for ip in [
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::UNSPECIFIED,
+            "::192.0.2.1".parse().unwrap(),
+        ] {
+            let id = RequestId(vec![1]);
+            let request = Message::Response(Response {
+                id,
+                body: ResponseBody::Pong {
+                    enr_seq: 15,
+                    ip: IpAddr::V6(ip),
+                    port: 80.try_into().unwrap(),
+                },
+            });
 
-        let encoded = request.clone().encode();
-        let decoded = Message::decode(&encoded).unwrap();
+            let encoded = request.clone().encode();
+            let decoded = Message::decode(&encoded).unwrap();
 
-        assert_eq!(request, decoded);
+            assert_eq!(request, decoded);
+        }
     }
 
     #[test]
