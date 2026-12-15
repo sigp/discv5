@@ -852,6 +852,8 @@ impl Handler {
             "Received an Authentication header message",
         );
 
+        // The challenge is only removed once the handshake turns out to be from the node. Anyone
+        // can send one in its name, which must neither end the challenge nor delay its expiry.
         if let Some(challenge) = self.active_challenges.get(&node_address) {
             match Session::establish_from_challenge(
                 self.key.clone(),
@@ -924,7 +926,16 @@ impl Handler {
                     );
                     // Keep the existing challenge in place without resetting its expiry timer.
                 }
+                Err(ChallengeError::MissingEnr) => {
+                    // There is no key to verify the handshake with, so anyone could have sent it.
+                    // Keep the existing challenge in place without resetting its expiry timer.
+                    warn!(
+                        %node_address,
+                        "Authentication header contained no ENR to verify it with. Ignoring packet from node",
+                    );
+                }
                 Err(ChallengeError::Other(e)) => {
+                    // The handshake has been verified to be from the node, but is invalid.
                     warn!(
                         error = ?e,
                         "Invalid Authentication header. Dropping session",

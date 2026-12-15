@@ -42,6 +42,10 @@ pub(crate) enum ChallengeError {
     /// The challenge signature did not verify; the caller should keep the existing challenge
     /// without resetting its expiry timer.
     InvalidSignature,
+    /// Neither the handshake nor the challenge carries an ENR of the node, so there is no key to
+    /// verify the handshake with; the caller should keep the existing challenge without resetting
+    /// its expiry timer.
+    MissingEnr,
     /// Any other failure; the caller should drop the challenge and fail the session.
     Other(Error),
 }
@@ -176,7 +180,7 @@ impl Session {
                         node = %remote_id,
                         "Peer did not respond with their ENR. Session could not be established",
                     );
-                    return Err(ChallengeError::Other(Error::SessionNotEstablished));
+                    return Err(ChallengeError::MissingEnr);
                 }
             };
             enr.public_key()
