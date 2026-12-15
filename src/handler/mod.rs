@@ -469,8 +469,6 @@ impl Handler {
     ) {
         if request_call.retries() >= self.request_retries {
             trace!(%node_address, "Request timed out");
-            // Remove the request from the awaiting packet_filter
-            self.remove_expected_response(node_address.socket_addr);
             // The request has timed out. We keep any established session for future use.
             self.fail_request(request_call, RequestError::Timeout, false)
                 .await;
@@ -1293,6 +1291,10 @@ impl Handler {
         error: RequestError,
         remove_session: bool,
     ) {
+        let node_address = request_call.contact().node_address();
+        // The request is no longer active, so no response to it is expected anymore.
+        self.remove_expected_response(node_address.socket_addr);
+
         // The Request has expired, remove the session.
         // Fail the current request
         match request_call.id() {
@@ -1310,7 +1312,6 @@ impl Handler {
             }
         }
 
-        let node_address = request_call.contact().node_address();
         self.fail_session(&node_address, error, remove_session)
             .await;
     }

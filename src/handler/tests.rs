@@ -1203,3 +1203,86 @@ async fn test_invalid_challenge_signature_does_not_reset_expiry() {
     assert!(handler.active_challenges.is_empty());
     assert!(handler.filter_expected_responses.read().is_empty());
 }
+
+/// Tests that a request that fails on a WHOAREYOU from the node no longer makes the packet filter
+/// expect a response from the node. Otherwise its address remains exempt from the filter.
+#[tokio::test]
+async fn request_failing_on_whoareyou_removes_expected_response() {
+    init();
+
+    let key = CombinedKey::generate_secp256k1();
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(socket.local_addr().unwrap().port())
+        .build(&key)
+        .unwrap();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: Some(Arc::new(socket)),
+        ipv6: None,
+    })
+    .build();
+    let (_exit, _handler_send, mut handler_recv, mut handler) =
+        build_handler(enr, key, config).await;
+
+    // We respond to the WHOAREYOU of a node with a secp256k1 key with a handshake, which the node
+    // challenges again. We cannot respond to a node with an ed25519 key at all.
+    for remote_key in [
+        CombinedKey::generate_secp256k1(),
+        CombinedKey::generate_ed25519(),
+    ] {
+        let remote_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote_enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(remote_socket.local_addr().unwrap().port())
+            .build(&remote_key)
+            .unwrap();
+        let node_address = NodeAddress {
+            socket_addr: remote_socket.local_addr().unwrap(),
+            node_id: remote_enr.node_id(),
+        };
+        let expected_responses = |handler: &Handler| {
+            handler
+                .filter_expected_responses
+                .read()
+                .get(&node_address.socket_addr)
+                .copied()
+        };
+
+        handler
+            .send_request(
+                remote_enr.into(),
+                HandlerReqId::External(RequestId(vec![1])),
+                RequestBody::Ping { enr_seq: 1 },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expected_responses(&handler), Some(1));
+
+        // The node challenges each packet we send for the request, until the request fails.
+        while let Some(requests) = handler.active_requests.get(&node_address) {
+            let message_nonce = *requests[0].packet().message_nonce();
+            let whoareyou =
+                Packet::new_whoareyou(message_nonce, rand::random(), Default::default(), 0);
+            let challenge_data =
+                ChallengeData::try_from(whoareyou.authenticated_data().as_slice()).unwrap();
+            handler
+                .handle_challenge(node_address.socket_addr, message_nonce, 0, challenge_data)
+                .await;
+        }
+
+        let failed = loop {
+            match handler_recv.try_recv() {
+                Ok(HandlerOut::RequestFailed(id, _)) => break id,
+                Ok(_) => {}
+                Err(e) => panic!("Expected the request to fail: {e}"),
+            }
+        };
+        assert_eq!(failed, RequestId(vec![1]));
+        assert_eq!(expected_responses(&handler), None);
+    }
+}
