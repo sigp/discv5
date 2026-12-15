@@ -1208,7 +1208,9 @@ impl Handler {
                         return;
                     }
                 } else {
-                    // This is the first instance
+                    // This is the first instance. Accept no more responses than the service
+                    // does, so that the node cannot keep the request active indefinitely.
+                    let total = total.min(crate::service::MAX_NODES_RESPONSES as u64);
                     *request_call.remaining_responses_mut() = Some(total - 1);
                     // add back the request and send the response
                     self.active_requests

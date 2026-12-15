@@ -1286,3 +1286,82 @@ async fn request_failing_on_whoareyou_removes_expected_response() {
         assert_eq!(expected_responses(&handler), None);
     }
 }
+
+/// Tests that a request is complete after as many NODES responses as the service accepts, even if
+/// the node announces more. Otherwise the node could keep the request active indefinitely, and the
+/// packet filter expecting a response from it.
+#[tokio::test]
+async fn nodes_responses_are_limited() {
+    init();
+
+    let key = CombinedKey::generate_secp256k1();
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(socket.local_addr().unwrap().port())
+        .build(&key)
+        .unwrap();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: Some(Arc::new(socket)),
+        ipv6: None,
+    })
+    .build();
+    let (_exit, _handler_send, mut handler_recv, mut handler) =
+        build_handler(enr, key, config).await;
+
+    let remote_key = CombinedKey::generate_secp256k1();
+    let remote_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let remote_enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(remote_socket.local_addr().unwrap().port())
+        .build(&remote_key)
+        .unwrap();
+    let node_address = NodeAddress {
+        socket_addr: remote_socket.local_addr().unwrap(),
+        node_id: remote_enr.node_id(),
+    };
+
+    let id = RequestId(vec![1]);
+    handler
+        .send_request(
+            remote_enr.into(),
+            HandlerReqId::External(id.clone()),
+            RequestBody::FindNode {
+                distances: vec![256],
+            },
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..crate::service::MAX_NODES_RESPONSES {
+        assert!(handler.active_requests.get(&node_address).is_some());
+        assert_eq!(
+            handler
+                .filter_expected_responses
+                .read()
+                .get(&node_address.socket_addr),
+            Some(&1)
+        );
+        let response = Response {
+            id: id.clone(),
+            body: ResponseBody::Nodes {
+                total: u64::MAX,
+                nodes: vec![],
+            },
+        };
+        handler
+            .handle_response(node_address.clone(), response)
+            .await;
+        assert!(matches!(
+            handler_recv.try_recv(),
+            Ok(HandlerOut::Response(..))
+        ));
+    }
+
+    assert!(handler.active_requests.get(&node_address).is_none());
+    assert!(handler.filter_expected_responses.read().is_empty());
+}
