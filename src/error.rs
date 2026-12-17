@@ -1,4 +1,4 @@
-use crate::{handler::Challenge, node_info::NonContactable};
+use crate::node_info::NonContactable;
 use alloy_rlp::Error as DecoderError;
 use std::fmt;
 
@@ -17,8 +17,6 @@ pub enum Error {
     InvalidRemotePublicKey,
     /// The secret key does not match the provided ENR.
     InvalidSecretKey,
-    /// An invalid signature was received for a challenge.
-    InvalidChallengeSignature(Box<Challenge>),
     /// The Service channel has been closed early.
     ServiceChannelClosed,
     /// The discv5 service is not running.
