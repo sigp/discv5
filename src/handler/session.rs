@@ -38,6 +38,7 @@ pub(crate) struct Session {
 }
 
 /// Error returned when establishing a session from an active challenge.
+#[derive(Debug)]
 pub(crate) enum ChallengeError {
     /// The challenge signature did not verify; the caller should keep the existing challenge
     /// without resetting its expiry timer.
@@ -148,6 +149,9 @@ impl Session {
     /// Generates session keys from an authentication header. If the IP of the ENR does not match the
     /// source IP address, we consider this session untrusted. The output returns a boolean which
     /// specifies if the Session is trusted or not.
+    ///
+    /// The handshake is rejected with [`ChallengeError::InvalidSignature`] unless it is signed by
+    /// the key of `remote_id`.
     pub(crate) fn establish_from_challenge(
         local_key: Arc<RwLock<CombinedKey>>,
         local_id: &NodeId,
@@ -179,6 +183,21 @@ impl Session {
                     return Err(ChallengeError::Other(Error::SessionNotEstablished));
                 }
             };
+
+            // The node id that the packet claims to be from is not authenticated. The handshake
+            // proves it by being signed with the key that the node id is derived from, so the ENR
+            // we take that key from must be the one of this very node. Otherwise anyone could
+            // complete the handshake in the name of another node, by signing it with a key of
+            // their own and sending the ENR for that key along.
+            let enr_node_id = enr.node_id();
+            if enr_node_id != *remote_id {
+                debug!(
+                    node = %remote_id,
+                    enr_node = %enr_node_id,
+                    "Handshake contained the ENR of another node",
+                );
+                return Err(ChallengeError::InvalidSignature);
+            }
             enr.public_key()
         };
 
