@@ -370,7 +370,7 @@ async fn multiple_messages() {
         let mut response_count = 0usize;
         loop {
             match sender_recv.recv().await {
-                Some(HandlerOut::Established(_, _, _)) => {
+                Some(HandlerOut::Established { .. }) => {
                     // now the session is established, send the rest of the messages
                     for _ in 0..messages_to_send - 1 {
                         let _ = sender_send.send(HandlerIn::Request(
@@ -810,7 +810,7 @@ async fn test_replay_active_requests() {
         ));
 
         match sender_recv.recv().await {
-            Some(HandlerOut::Established(_, _, _)) => {
+            Some(HandlerOut::Established { .. }) => {
                 // Sleep until receiver's session expired.
                 tokio::time::sleep(receiver_session_timeout.add(Duration::from_millis(500))).await;
                 // send the rest of the messages
