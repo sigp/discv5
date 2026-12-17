@@ -1,6 +1,6 @@
 //! This module defines the raw UDP message packets for Discovery v5.1.
 //!
-//! The [discv5 wire specification](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md) provides further information on UDP message packets as implemented in this module.
+//! The [discv5 wire specification](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md) provides further information on UDP message packets as implemented in this module.
 //!
 //! A [`Packet`] defines all raw UDP message variants and implements the encoding/decoding
 //! logic.
