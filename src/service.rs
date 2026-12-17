@@ -682,6 +682,45 @@ impl Service {
         }
     }
 
+    /// Collects the nodes of a NODES response that is split over `total` messages.
+    ///
+    /// Returns `None` if more messages are expected, in which case the nodes are stored until
+    /// the next message arrives. Otherwise returns all the nodes received for this request.
+    fn collect_nodes_responses(
+        &mut self,
+        id: &RequestId,
+        total: u64,
+        mut nodes: Vec<Enr>,
+    ) -> Option<Vec<Enr>> {
+        let mut current_response = self.active_nodes_responses.remove(id).unwrap_or_default();
+
+        debug!(
+            "Nodes Response: {} of {} received",
+            current_response.count, total
+        );
+        // If there are more requests coming, store the nodes and wait for
+        // another response
+        // If we have already received all our required nodes, drop any extra
+        // rpc messages.
+        if current_response.received_nodes.len() < self.config.max_nodes_response
+            && (current_response.count as u64) < total
+            && current_response.count < MAX_NODES_RESPONSES
+        {
+            current_response.count += 1;
+
+            current_response.received_nodes.append(&mut nodes);
+            self.active_nodes_responses
+                .insert(id.clone(), current_response);
+            return None;
+        }
+
+        // have received all the Nodes responses we are willing to accept
+        // ignore duplicates here as they will be handled when adding
+        // to the DHT
+        current_response.received_nodes.append(&mut nodes);
+        Some(current_response.received_nodes)
+    }
+
     /// Processes an RPC response from a peer.
     fn handle_rpc_response(&mut self, node_address: NodeAddress, response: Response) {
         // verify we know of the rpc_id
@@ -737,8 +776,22 @@ impl Service {
                     _ => unreachable!(),
                 };
 
-                if let Some(CallbackResponse::Nodes(callback)) = active_request.callback.take() {
-                    if let Err(e) = callback.send(Ok(nodes)) {
+                if matches!(active_request.callback, Some(CallbackResponse::Nodes(_))) {
+                    // The response may be split over multiple messages. Wait for all of them
+                    // before returning the nodes to the user.
+                    if total > 1 {
+                        match self.collect_nodes_responses(&id, total, nodes) {
+                            Some(all_nodes) => nodes = all_nodes,
+                            None => {
+                                self.active_requests.insert(id, active_request);
+                                return;
+                            }
+                        }
+                    }
+                    self.active_nodes_responses.remove(&id);
+                    if let Some(CallbackResponse::Nodes(callback)) = active_request.callback.take()
+                        && let Err(e) = callback.send(Ok(nodes))
+                    {
                         warn!(error = ?e, "Failed to send response in callback")
                     }
                     return;
@@ -781,35 +834,13 @@ impl Service {
 
                 // handle the case that there is more than one response
                 if total > 1 {
-                    let mut current_response =
-                        self.active_nodes_responses.remove(&id).unwrap_or_default();
-
-                    debug!(
-                        "Nodes Response: {} of {} received",
-                        current_response.count, total
-                    );
-                    // If there are more requests coming, store the nodes and wait for
-                    // another response
-                    // If we have already received all our required nodes, drop any extra
-                    // rpc messages.
-                    if current_response.received_nodes.len() < self.config.max_nodes_response
-                        && (current_response.count as u64) < total
-                        && current_response.count < MAX_NODES_RESPONSES
-                    {
-                        current_response.count += 1;
-
-                        current_response.received_nodes.append(&mut nodes);
-                        self.active_nodes_responses
-                            .insert(id.clone(), current_response);
-                        self.active_requests.insert(id, active_request);
-                        return;
+                    match self.collect_nodes_responses(&id, total, nodes) {
+                        Some(all_nodes) => nodes = all_nodes,
+                        None => {
+                            self.active_requests.insert(id, active_request);
+                            return;
+                        }
                     }
-
-                    // have received all the Nodes responses we are willing to accept
-                    // ignore duplicates here as they will be handled when adding
-                    // to the DHT
-                    current_response.received_nodes.append(&mut nodes);
-                    nodes = current_response.received_nodes;
                 }
 
                 debug!(
@@ -1510,6 +1541,7 @@ impl Service {
             // support a request error.
             match active_request.callback {
                 Some(CallbackResponse::Nodes(callback)) => {
+                    self.active_nodes_responses.remove(&id);
                     callback
                         .send(Err(error))
                         .unwrap_or_else(|_| debug!("Couldn't send Nodes error response to user"));

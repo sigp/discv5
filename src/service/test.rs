@@ -440,6 +440,100 @@ async fn test_handling_concurrent_responses() {
     assert!(service.active_nodes_responses.is_empty());
 }
 
+#[tokio::test]
+async fn test_designated_find_node_collects_all_responses() {
+    init();
+
+    // Seed is chosen such that all nodes are in the 256th distance of the first node.
+    let seed = 1652;
+    let mut keypairs = generate_deterministic_keypair(5, seed);
+
+    let mut service = {
+        let enr_key = keypairs.pop().unwrap();
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(10005)
+            .build(&enr_key)
+            .unwrap();
+        build_service(
+            Arc::new(RwLock::new(enr)),
+            Arc::new(RwLock::new(enr_key)),
+            false,
+        )
+        .await
+    };
+
+    let node_contact: NodeContact = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(10006)
+        .build(&keypairs.remove(0))
+        .unwrap()
+        .into();
+    let node_address = node_contact.node_address();
+
+    // A FINDNODE request made through `find_node_designated_peer`, i.e. with a callback.
+    let (callback_send, mut callback_recv) = oneshot::channel();
+    service.active_requests.insert(
+        RequestId(vec![1]),
+        ActiveRequest {
+            contact: node_contact,
+            request_body: RequestBody::FindNode {
+                distances: vec![254, 255, 256],
+            },
+            query_id: None,
+            callback: Some(CallbackResponse::Nodes(callback_send)),
+        },
+    );
+
+    let mut enrs_for_response = keypairs
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            Enr::builder()
+                .ip4(Ipv4Addr::LOCALHOST)
+                .udp4(10007 + i as u16)
+                .build(key)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let expected = enrs_for_response.clone();
+
+    // The peer answers with three NODES messages.
+    for _ in 0..2 {
+        service.handle_rpc_response(
+            node_address.clone(),
+            Response {
+                id: RequestId(vec![1]),
+                body: ResponseBody::Nodes {
+                    total: 3,
+                    nodes: vec![enrs_for_response.remove(0)],
+                },
+            },
+        );
+        // The request stays active until the last message arrives.
+        assert_eq!(1, service.active_requests.len());
+        assert!(callback_recv.try_recv().is_err());
+    }
+    service.handle_rpc_response(
+        node_address,
+        Response {
+            id: RequestId(vec![1]),
+            body: ResponseBody::Nodes {
+                total: 3,
+                nodes: vec![enrs_for_response.remove(0)],
+            },
+        },
+    );
+    assert!(service.active_requests.is_empty());
+    assert!(service.active_nodes_responses.is_empty());
+
+    let nodes = callback_recv
+        .try_recv()
+        .expect("callback should have been called")
+        .expect("request should have succeeded");
+    assert_eq!(expected, nodes);
+}
+
 fn generate_rand_ipv4() -> Ipv4Addr {
     let a: u8 = rand::random();
     let b: u8 = rand::random();
