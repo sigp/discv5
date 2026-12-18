@@ -23,8 +23,6 @@ pub enum Error {
     ServiceNotStarted,
     /// The service has is already running.
     ServiceAlreadyStarted,
-    /// A session could not be established with the remote.
-    SessionNotEstablished,
     /// An RLP decoding error occurred.
     RLPError(DecoderError),
     /// Failed to encrypt a message.

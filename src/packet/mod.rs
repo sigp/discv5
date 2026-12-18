@@ -56,6 +56,7 @@ pub type MessageNonce = [u8; MESSAGE_NONCE_LENGTH];
 pub type IdNonce = [u8; ID_NONCE_LENGTH];
 
 // This is the WHOAREYOU authenticated data.
+#[derive(Clone)]
 pub(crate) struct ChallengeData([u8; 63]);
 
 impl std::fmt::Debug for ChallengeData {
