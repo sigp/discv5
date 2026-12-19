@@ -167,17 +167,19 @@ impl Filter {
                 .ban_nodes
                 .insert(node_address.node_id, ban_timeout);
 
-            // If we are tracking banned nodes per IP, add to the count. If the count is higher
-            // than our tolerance, ban the IP.
+            // If we are tracking banned nodes per IP, add to the count. If the count reaches or
+            // exceeds our tolerance, ban the IP.
             if let Some(max_bans_per_ip) = self.max_bans_per_ip {
                 let ip = node_address.socket_addr.ip();
-                if let Some(banned_count) = self.banned_nodes.get_mut(&ip) {
+                let banned_count = if let Some(banned_count) = self.banned_nodes.get_mut(&ip) {
                     *banned_count += 1;
-                    if *banned_count >= max_bans_per_ip {
-                        PERMIT_BAN_LIST.write().ban_ips.insert(ip, ban_timeout);
-                    }
+                    *banned_count
                 } else {
-                    self.banned_nodes.insert(ip, 0);
+                    self.banned_nodes.insert(ip, 1);
+                    1
+                };
+                if banned_count >= max_bans_per_ip {
+                    PERMIT_BAN_LIST.write().ban_ips.insert(ip, ban_timeout);
                 }
             }
 
@@ -217,5 +219,61 @@ impl Filter {
         if let Some(rate_limiter) = self.rate_limiter.as_mut() {
             rate_limiter.prune();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_bans_per_ip_off_by_one() {
+        use crate::packet::ProtocolIdentity;
+        use std::str::FromStr;
+
+        let ip = IpAddr::from_str("198.51.100.42").unwrap();
+        let socket_addr = SocketAddr::new(ip, 9000);
+        let max_bans_per_ip = 2;
+
+        let rate_limiter = rate_limiter::RateLimiterBuilder::new()
+            .total_n_every(100, Duration::from_secs(60))
+            .node_one_every(Duration::from_secs(60))
+            .build()
+            .unwrap();
+
+        let config = FilterConfig {
+            enabled: true,
+            rate_limiter: Some(rate_limiter),
+            max_nodes_per_ip: None,
+            max_bans_per_ip: Some(max_bans_per_ip),
+        };
+
+        let mut filter = Filter::new(config, Some(Duration::from_secs(60)));
+        let mut node_ids = Vec::new();
+
+        for _ in 0..max_bans_per_ip {
+            let node_id = NodeId::random();
+            node_ids.push(node_id);
+            let node_addr = NodeAddress::new(socket_addr, node_id);
+            let packet = Packet::new_random(&node_id, ProtocolIdentity::default());
+
+            assert!(filter.final_pass(&node_addr, &packet));
+            assert!(!filter.final_pass(&node_addr, &packet));
+        }
+
+        let is_ip_banned = PERMIT_BAN_LIST.read().ban_ips.contains_key(&ip);
+
+        {
+            let mut list = PERMIT_BAN_LIST.write();
+            list.ban_ips.remove(&ip);
+            for node_id in node_ids {
+                list.ban_nodes.remove(&node_id);
+            }
+        }
+
+        assert!(
+            is_ip_banned,
+            "expected IP to be banned after {max_bans_per_ip} banned nodes"
+        );
     }
 }
