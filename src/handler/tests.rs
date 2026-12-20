@@ -829,6 +829,7 @@ async fn test_replay_active_requests() {
             handler_out => panic!("Unexpected message: {:?}", handler_out),
         }
 
+        let mut session_reestablished = false;
         loop {
             match sender_recv.recv().await {
                 Some(HandlerOut::Response(_, response)) => {
@@ -837,10 +838,20 @@ async fn test_replay_active_requests() {
                     if response_count == messages_to_send {
                         // Notify the handlers that the message exchange has been completed.
                         assert!(expected_request_ids.is_empty());
+                        // The receiver's session expired, so the session was re-established.
+                        assert!(session_reestablished);
+
                         sender_exit.send(()).unwrap();
                         receiver_exit.send(()).unwrap();
                         return;
                     }
+                }
+                // The receiver no longer had a valid session and answered our request with a
+                // WHOAREYOU, which re-establishes the session.
+                Some(HandlerOut::Established(_, _, direction)) => {
+                    assert_eq!(direction, ConnectionDirection::Incoming);
+                    assert!(!session_reestablished);
+                    session_reestablished = true;
                 }
                 _ => continue,
             };
