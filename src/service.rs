@@ -740,8 +740,7 @@ impl Service {
                 // Filter out any nodes that are not of the correct distance
                 let peer_key: kbucket::Key<NodeId> = node_id.into();
 
-                // The distances we send are sanitized an ordered.
-                // We never send an ENR request in combination of other requests.
+                // Designated requests can mix distance zero with other distances.
                 if distances_requested.len() == 1 && distances_requested[0] == 0 {
                     // we requested an ENR update
                     if nodes.len() > 1 {
@@ -756,10 +755,9 @@ impl Service {
                 } else {
                     let before_len = nodes.len();
                     nodes.retain(|enr| {
-                        peer_key
-                            .log2_distance(&enr.node_id().into())
-                            .map(|distance| distances_requested.contains(&distance))
-                            .unwrap_or_else(|| false)
+                        // The responding peer has distance zero from itself.
+                        let distance = peer_key.log2_distance(&enr.node_id().into()).unwrap_or(0);
+                        distances_requested.contains(&distance)
                     });
 
                     if nodes.len() < before_len {

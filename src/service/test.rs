@@ -805,3 +805,16 @@ async fn test_designated_find_node_drops_records_of_unrequested_distances() {
 
     assert_eq!(receiver.try_recv().unwrap().unwrap(), Vec::<Enr>::new());
 }
+
+#[tokio::test]
+async fn test_designated_find_node_keeps_peer_at_mixed_distances() {
+    let (mut service, contact, mut records) =
+        designated_setup(10505, Ipv4Addr::new(192, 0, 2, 2), 1).await;
+    let mut distances = distances_to(&contact, &records);
+    distances.insert(0, 0);
+    records.insert(0, contact.enr().unwrap());
+    let mut receiver = designated_request(&mut service, &contact, distances);
+
+    service.handle_rpc_response(contact.node_address(), nodes_response(1, records.clone()));
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), records);
+}
