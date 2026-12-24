@@ -736,6 +736,12 @@ impl Handler {
         // must not panic.
         let node_address = request_call.contact().node_address();
         let auth_message_nonce = auth_packet.header.message_nonce;
+
+        // Purge and report expired sessions before the new session is reported as established.
+        // An expired session with this node may still be in the cache, and the application must
+        // not learn of its expiry after it has learned of the new session.
+        self.remove_expired_sessions().await;
+
         match request_call.contact().enr() {
             Some(enr) => {
                 // NOTE: Here we decide if the session is outgoing or ingoing. The condition for an
@@ -864,6 +870,11 @@ impl Handler {
                     // Remove the active challenge and its expected response entry.
                     self.active_challenges.remove(&node_address);
                     self.remove_expected_response(node_address.socket_addr);
+                    // Purge and report expired sessions before the new session is reported as
+                    // established. An expired session with this node may still be in the cache,
+                    // and the application must not learn of its expiry after it has learned of
+                    // the new session.
+                    self.remove_expired_sessions().await;
                     // Receiving an AuthResponse must give us an up-to-date view of the node ENR.
                     // Verify the ENR is valid
                     if self.verify_enr(&enr, &node_address) {
@@ -1257,6 +1268,9 @@ impl Handler {
 
     /// Establishes a new session with a peer, or re-establishes an existing session if a
     /// new challenge was issued during an ongoing session.
+    ///
+    /// The caller purges expired sessions with `remove_expired_sessions` before it reports the
+    /// session as established, so this does not purge them again.
     async fn new_session(
         &mut self,
         node_address: NodeAddress,
@@ -1265,9 +1279,6 @@ impl Handler {
         // handshake to re-establish a session, if applicable.
         message_nonce: Option<MessageNonce>,
     ) {
-        // Clear the session cache and report expired elements
-        self.remove_expired_sessions().await;
-
         if let Some(current_session) = self.sessions.get_mut(&node_address) {
             current_session.update(session);
             // If a session is re-established, due to a new handshake during an ongoing
