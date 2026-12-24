@@ -1121,50 +1121,6 @@ async fn test_send_pending_request() {
 }
 
 #[tokio::test]
-async fn test_failed_handshake_removes_expected_response() {
-    init();
-
-    let ip = Ipv4Addr::LOCALHOST;
-    let key = CombinedKey::generate_secp256k1();
-    let local_enr = Enr::builder().ip4(ip).udp4(0).build(&key).unwrap();
-    let config = ConfigBuilder::new(ListenConfig::Ipv4 { ip, port: 0 })
-        .enable_packet_filter()
-        .build();
-    let (_exit, _send, _recv, mut handler) = build_handler(local_enr, key, config).await;
-
-    let remote_key = CombinedKey::generate_secp256k1();
-    let remote_enr = Enr::builder()
-        .ip4(ip)
-        .udp4(5010)
-        .build(&remote_key)
-        .unwrap();
-    let node_address = NodeAddress {
-        socket_addr: (ip, 5010).into(),
-        node_id: remote_enr.node_id(),
-    };
-
-    handler
-        .send_challenge(WhoAreYouRef(node_address.clone(), [0u8; 12]), None)
-        .await;
-    assert_eq!(handler.active_challenges.len(), 1);
-    assert_eq!(
-        handler
-            .filter_expected_responses
-            .read()
-            .get(&node_address.socket_addr),
-        Some(&1)
-    );
-
-    // Handshake with no ENR on either side fails with SessionNotEstablished.
-    handler
-        .handle_auth_message(node_address.clone(), [0u8; 12], &[], &[], None, &[], &[])
-        .await;
-
-    assert!(handler.active_challenges.is_empty());
-    assert!(handler.filter_expected_responses.read().is_empty());
-}
-
-#[tokio::test]
 async fn test_invalid_challenge_signature_does_not_reset_expiry() {
     init();
 
@@ -1234,6 +1190,258 @@ async fn test_invalid_challenge_signature_does_not_reset_expiry() {
     assert!(expired, "challenge expiry was reset by invalid signatures");
     assert!(handler.active_challenges.is_empty());
     assert!(handler.filter_expected_responses.read().is_empty());
+}
+
+/// A handler that has challenged a node, with a request to the node pending on the challenge.
+struct Challenged {
+    handler: Handler,
+    handler_recv: mpsc::Receiver<HandlerOut>,
+    enr: Enr,
+    remote_key: Arc<RwLock<CombinedKey>>,
+    remote_enr: Enr,
+    node_address: NodeAddress,
+    challenge_data: ChallengeData,
+}
+
+impl Challenged {
+    async fn new(knows_enr: bool) -> Self {
+        let key = CombinedKey::generate_secp256k1();
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(socket.local_addr().unwrap().port())
+            .build(&key)
+            .unwrap();
+        let config = ConfigBuilder::new(ListenConfig::FromSockets {
+            ipv4: Some(Arc::new(socket)),
+            ipv6: None,
+        })
+        .request_timeout(Duration::from_secs(10))
+        .build();
+        let (_, _, handler_recv, mut handler) = build_handler(enr.clone(), key, config).await;
+
+        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let remote_enr = Enr::builder()
+            .ip4(Ipv4Addr::LOCALHOST)
+            .udp4(remote_socket.local_addr().unwrap().port())
+            .build(&remote_key)
+            .unwrap();
+        let node_address = NodeAddress {
+            socket_addr: remote_socket.local_addr().unwrap(),
+            node_id: remote_enr.node_id(),
+        };
+
+        handler
+            .send_challenge(
+                WhoAreYouRef(node_address.clone(), rand::random()),
+                knows_enr.then(|| remote_enr.clone()),
+            )
+            .await;
+        handler
+            .send_request(
+                remote_enr.clone().into(),
+                HandlerReqId::External(RequestId(vec![1])),
+                RequestBody::Ping { enr_seq: 1 },
+            )
+            .await
+            .unwrap();
+        let challenge_data = handler
+            .active_challenges
+            .get(&node_address)
+            .unwrap()
+            .data
+            .clone();
+
+        Challenged {
+            handler,
+            handler_recv,
+            enr,
+            remote_key: arc_rw!(remote_key),
+            remote_enr,
+            node_address,
+            challenge_data,
+        }
+    }
+
+    /// A handshake in the name of the node, signed by the given key and with the given ENR sent
+    /// along.
+    fn handshake(&self, key: Arc<RwLock<CombinedKey>>, enr: Option<Enr>) -> Packet {
+        let message = Request {
+            id: RequestId(vec![2]),
+            body: RequestBody::Ping { enr_seq: 1 },
+        };
+        Session::encrypt_with_header(
+            &self.enr.clone().into(),
+            key,
+            enr,
+            &self.node_address.node_id,
+            ProtocolIdentity::default(),
+            &self.challenge_data,
+            &message.encode(),
+        )
+        .unwrap()
+        .0
+    }
+
+    async fn respond(&mut self, handshake: &Packet) {
+        let PacketKind::Handshake {
+            id_nonce_sig,
+            ephem_pubkey,
+            enr_record,
+            ..
+        } = &handshake.header.kind
+        else {
+            panic!("Expected a handshake packet");
+        };
+        self.handler
+            .handle_auth_message(
+                self.node_address.clone(),
+                handshake.header.message_nonce,
+                id_nonce_sig,
+                ephem_pubkey,
+                enr_record.clone(),
+                &handshake.message,
+                &handshake.authenticated_data(),
+            )
+            .await;
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.handler.active_challenges.deadline(&self.node_address)
+    }
+
+    fn pending_requests(&self) -> usize {
+        self.handler
+            .pending_requests
+            .get(&self.node_address)
+            .map_or(0, Vec::len)
+    }
+
+    fn expected_responses(&self) -> usize {
+        self.handler
+            .filter_expected_responses
+            .read()
+            .get(&self.node_address.socket_addr)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+/// Tests that a handshake that is rejected for its signature leaves the challenge it responds to
+/// as it is. Anyone can send such a handshake in the name of the challenged node. If it extended
+/// the challenge, it could keep the challenge, and the requests to the node that it holds back,
+/// alive indefinitely.
+#[tokio::test]
+async fn rejected_handshake_keeps_challenge_deadline() {
+    init();
+
+    let mut challenged = Challenged::new(true).await;
+    let deadline = challenged.deadline().unwrap();
+
+    // Handshakes signed by another key keep arriving. The challenge is kept, so that the node can
+    // still complete it, but it expires as planned.
+    for _ in 0..4 {
+        sleep(Duration::from_millis(20)).await;
+        let handshake = challenged.handshake(arc_rw!(CombinedKey::generate_secp256k1()), None);
+        challenged.respond(&handshake).await;
+        assert_eq!(challenged.deadline(), Some(deadline));
+        assert_eq!(challenged.pending_requests(), 1);
+        assert_eq!(challenged.expected_responses(), 1);
+        assert!(challenged.handler_recv.try_recv().is_err());
+    }
+
+    // The node completes the challenge, and the pending request is sent. Only a response to it is
+    // expected now.
+    let handshake = challenged.handshake(
+        challenged.remote_key.clone(),
+        Some(challenged.remote_enr.clone()),
+    );
+    challenged.respond(&handshake).await;
+    assert_eq!(challenged.deadline(), None);
+    assert_eq!(challenged.pending_requests(), 0);
+    assert_eq!(challenged.expected_responses(), 1);
+    assert!(matches!(
+        challenged.handler_recv.try_recv(),
+        Ok(HandlerOut::Established(..))
+    ));
+}
+
+/// Tests that a handshake without an ENR, for a node whose ENR is not known, leaves the challenge
+/// it responds to as it is. There is no key to verify it with, so anyone can send such a
+/// handshake in the name of the challenged node. It must not end the challenge, or fail the
+/// requests to the node.
+#[tokio::test]
+async fn handshake_without_enr_keeps_challenge() {
+    init();
+
+    let mut challenged = Challenged::new(false).await;
+    let deadline = challenged.deadline().unwrap();
+
+    let handshake = challenged.handshake(arc_rw!(CombinedKey::generate_secp256k1()), None);
+    challenged.respond(&handshake).await;
+    assert_eq!(challenged.deadline(), Some(deadline));
+    assert_eq!(challenged.pending_requests(), 1);
+    assert_eq!(challenged.expected_responses(), 1);
+    assert!(challenged.handler_recv.try_recv().is_err());
+
+    // The node completes the challenge, sending its ENR along.
+    let handshake = challenged.handshake(
+        challenged.remote_key.clone(),
+        Some(challenged.remote_enr.clone()),
+    );
+    challenged.respond(&handshake).await;
+    assert_eq!(challenged.deadline(), None);
+    assert_eq!(challenged.pending_requests(), 0);
+    assert!(matches!(
+        challenged.handler_recv.try_recv(),
+        Ok(HandlerOut::Established(..))
+    ));
+}
+
+/// Tests that a handshake that is signed by the node, but invalid otherwise, ends the challenge
+/// and fails the requests to the node. The packet filter must no longer expect a response to the
+/// challenge.
+#[tokio::test]
+async fn invalid_handshake_from_node_ends_challenge() {
+    init();
+
+    let mut challenged = Challenged::new(true).await;
+
+    // The handshake carries an invalid ephemeral key, which the node signs nonetheless.
+    let mut handshake = challenged.handshake(challenged.remote_key.clone(), None);
+    let PacketKind::Handshake {
+        id_nonce_sig,
+        ephem_pubkey,
+        ..
+    } = &mut handshake.header.kind
+    else {
+        panic!("Expected a handshake packet");
+    };
+    *ephem_pubkey = vec![0; ephem_pubkey.len()];
+    *id_nonce_sig = crypto::sign_nonce(
+        &challenged.remote_key.read(),
+        &challenged.challenge_data,
+        ephem_pubkey,
+        &challenged.enr.node_id(),
+    )
+    .unwrap();
+
+    challenged.respond(&handshake).await;
+    assert_eq!(challenged.deadline(), None);
+    assert_eq!(challenged.pending_requests(), 0);
+    assert_eq!(challenged.expected_responses(), 0);
+    assert!(matches!(
+        challenged.handler_recv.try_recv(),
+        Ok(HandlerOut::RequestFailed(
+            _,
+            RequestError::InvalidRemotePacket
+        ))
+    ));
 }
 
 // Tests that the expiry of a session is reported before the session that replaces it is reported
