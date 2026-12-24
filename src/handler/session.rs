@@ -37,6 +37,21 @@ pub(crate) struct Session {
     counter: u32,
 }
 
+/// Error returned when establishing a session from an active challenge.
+pub(crate) enum ChallengeError {
+    /// The challenge signature did not verify; the caller should keep the existing challenge
+    /// without resetting its expiry timer.
+    InvalidSignature,
+    /// Any other failure; the caller should drop the challenge and fail the session.
+    Other(Error),
+}
+
+impl From<Error> for ChallengeError {
+    fn from(err: Error) -> Self {
+        ChallengeError::Other(err)
+    }
+}
+
 impl Session {
     pub fn new(keys: Keys) -> Self {
         Session {
@@ -137,14 +152,14 @@ impl Session {
         local_key: Arc<RwLock<CombinedKey>>,
         local_id: &NodeId,
         remote_id: &NodeId,
-        challenge: Challenge,
+        challenge: &Challenge,
         id_nonce_sig: &[u8],
         ephem_pubkey: &[u8],
         enr_record: Option<Enr>,
-    ) -> Result<(Session, Enr), Error> {
+    ) -> Result<(Session, Enr), ChallengeError> {
         // check and verify a potential ENR update
 
-        // Duplicate code here to avoid cloning an ENR
+        // Duplicate code here to avoid cloning an ENR before signature verification
         let remote_public_key = {
             let enr = match (enr_record.as_ref(), challenge.remote_enr.as_ref()) {
                 (Some(new_enr), Some(known_enr)) => {
@@ -161,7 +176,7 @@ impl Session {
                         node = %remote_id,
                         "Peer did not respond with their ENR. Session could not be established",
                     );
-                    return Err(Error::SessionNotEstablished);
+                    return Err(ChallengeError::Other(Error::SessionNotEstablished));
                 }
             };
             enr.public_key()
@@ -175,7 +190,7 @@ impl Session {
             local_id,
             id_nonce_sig,
         ) {
-            return Err(Error::InvalidChallengeSignature(Box::new(challenge)));
+            return Err(ChallengeError::InvalidSignature);
         }
 
         // The keys are derived after the message has been verified to prevent potential extra work
@@ -195,18 +210,16 @@ impl Session {
             decryption_key,
         };
 
-        // Takes ownership of the provided ENRs - Slightly annoying code duplication, but avoids
-        // cloning ENRs
-        let session_enr = match (enr_record, challenge.remote_enr) {
+        let session_enr = match (enr_record, challenge.remote_enr.as_ref()) {
             (Some(new_enr), Some(known_enr)) => {
                 if new_enr.seq() > known_enr.seq() {
                     new_enr
                 } else {
-                    known_enr
+                    known_enr.clone()
                 }
             }
             (Some(new_enr), None) => new_enr,
-            (None, Some(known_enr)) => known_enr,
+            (None, Some(known_enr)) => known_enr.clone(),
             (None, None) => unreachable!("Checked in the first match above"),
         };
 

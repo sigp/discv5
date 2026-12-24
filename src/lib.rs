@@ -1,5 +1,5 @@
 #![deny(rustdoc::broken_intra_doc_links)]
-//! An implementation of [Discovery V5](https://github.com/ethereum/devp2p/blob/master/discv5/discv5.md).
+//! An implementation of [Discovery V5](https://github.com/ethereum/network-specs/blob/master/discovery/discv5/discv5.md).
 //!
 //! # Overview
 //!
