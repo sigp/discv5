@@ -1320,3 +1320,205 @@ async fn test_expired_session_reported_before_outgoing_session_established() {
     ));
     assert!(recv.try_recv().is_err());
 }
+
+/// Tests that a handshake only establishes a session if it is signed by the key of the node it
+/// claims to be from, regardless of the ENR sent along with it.
+#[test]
+fn handshake_must_be_signed_by_claimed_node() {
+    let protocol_identity = ProtocolIdentity::default();
+    let key = |byte: u8| CombinedKey::secp256k1_from_bytes(&mut [byte; 32]).unwrap();
+    let enr = |byte: u8, seq: u64| {
+        let mut enr = Enr::builder()
+            .ip4(Ipv4Addr::new(192, 0, 2, byte))
+            .udp4(9000)
+            .build(&key(byte))
+            .unwrap();
+        enr.set_seq(seq, &key(byte)).unwrap();
+        enr
+    };
+
+    const LOCAL: u8 = 1;
+    const NODE: u8 = 2;
+    const OTHER: u8 = 3;
+    let local_id = enr(LOCAL, 1).node_id();
+    let node_id = enr(NODE, 1).node_id();
+
+    // Responds to a challenge in the name of `node_id`, signed by the given key and with the
+    // given ENR sent along. Returns the node id and sequence number of the ENR of the established
+    // session.
+    let handshake = |signed_by: u8, sent_enr: Option<Enr>, known_enr: Option<Enr>| {
+        let packet = Packet::new_whoareyou(rand::random(), rand::random(), protocol_identity, 0);
+        let data = ChallengeData::try_from(packet.authenticated_data().as_slice()).unwrap();
+        let challenge = Challenge {
+            packet,
+            data,
+            remote_enr: known_enr,
+        };
+
+        let (response, _) = Session::encrypt_with_header(
+            &enr(LOCAL, 1).into(),
+            arc_rw!(key(signed_by)),
+            sent_enr,
+            &node_id,
+            protocol_identity,
+            &challenge.data,
+            b"message",
+        )
+        .unwrap();
+        let PacketKind::Handshake {
+            id_nonce_sig,
+            ephem_pubkey,
+            enr_record,
+            ..
+        } = response.header.kind
+        else {
+            panic!("Expected a handshake packet");
+        };
+
+        Session::establish_from_challenge(
+            arc_rw!(key(LOCAL)),
+            &local_id,
+            &node_id,
+            &challenge,
+            &id_nonce_sig,
+            &ephem_pubkey,
+            enr_record,
+        )
+        .map(|(_session, enr)| (enr.node_id(), enr.seq()))
+    };
+
+    // The node itself, with or without us knowing its ENR, or an outdated one.
+    assert_eq!(
+        handshake(NODE, Some(enr(NODE, 1)), None).unwrap(),
+        (node_id, 1)
+    );
+    assert_eq!(
+        handshake(NODE, None, Some(enr(NODE, 1))).unwrap(),
+        (node_id, 1)
+    );
+    assert_eq!(
+        handshake(NODE, Some(enr(NODE, 2)), Some(enr(NODE, 1))).unwrap(),
+        (node_id, 2)
+    );
+
+    // Another node, sending the ENR that matches its key. The ENR being newer than the one we
+    // know of the node must not make us use its key.
+    for known_enr in [None, Some(enr(NODE, 1)), Some(enr(NODE, 3))] {
+        let result = handshake(OTHER, Some(enr(OTHER, 2)), known_enr);
+        assert!(matches!(result, Err(ChallengeError::InvalidSignature)));
+    }
+    let result = handshake(OTHER, None, Some(enr(NODE, 1)));
+    assert!(matches!(result, Err(ChallengeError::InvalidSignature)));
+}
+
+/// Tests that nobody can act in the name of another node by completing the handshake with a key
+/// of their own, sending the ENR for that key along. In particular, the other node must not be
+/// reported as having an unverifiable ENR, which removes it from the routing table.
+#[tokio::test]
+async fn handshake_with_enr_of_another_node_is_rejected() {
+    init();
+
+    let protocol_identity = ProtocolIdentity::default();
+    let wait = Duration::from_secs(5);
+
+    // The node under attack.
+    let key = CombinedKey::generate_secp256k1();
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let socket_addr = socket.local_addr().unwrap();
+    let enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(socket_addr.port())
+        .build(&key)
+        .unwrap();
+    let node_id = enr.node_id();
+    let config = ConfigBuilder::new(ListenConfig::FromSockets {
+        ipv4: Some(Arc::new(socket)),
+        ipv6: None,
+    })
+    .build();
+    let (_exit, handler_send, mut handler_recv) =
+        Handler::spawn(arc_rw!(enr.clone()), arc_rw!(key), config)
+            .await
+            .unwrap();
+
+    // The node that the attacker claims to be, which the node under attack knows.
+    let victim_enr = Enr::builder()
+        .ip4(Ipv4Addr::new(192, 0, 2, 1))
+        .udp4(9000)
+        .build(&CombinedKey::generate_secp256k1())
+        .unwrap();
+    let victim_id = victim_enr.node_id();
+
+    // The attacker. Its ENR is newer than the one of the victim.
+    let attacker_key = CombinedKey::generate_secp256k1();
+    let attacker_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mut attacker_enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(attacker_socket.local_addr().unwrap().port())
+        .build(&attacker_key)
+        .unwrap();
+    attacker_enr
+        .set_seq(victim_enr.seq() + 1, &attacker_key)
+        .unwrap();
+
+    // The attacker sends a packet that claims to be from the victim, and is challenged.
+    let packet = Packet::new_random(&victim_id, protocol_identity).encode(&node_id);
+    attacker_socket.send_to(&packet, socket_addr).await.unwrap();
+    let wru_ref = loop {
+        let event = tokio::time::timeout(wait, handler_recv.recv()).await;
+        if let Some(HandlerOut::WhoAreYou(wru_ref)) = event.expect("Expected a WHOAREYOU request") {
+            break wru_ref;
+        }
+    };
+    handler_send
+        .send(HandlerIn::WhoAreYou(wru_ref, Some(victim_enr)))
+        .unwrap();
+
+    // It responds to the challenge with a handshake signed by its own key.
+    let mut buffer = [0; 1280];
+    let (length, _) = tokio::time::timeout(wait, attacker_socket.recv_from(&mut buffer))
+        .await
+        .expect("Expected a WHOAREYOU packet")
+        .unwrap();
+    let (_, challenge_data) =
+        Packet::decode(&victim_id, protocol_identity, &buffer[..length]).unwrap();
+    let challenge_data = ChallengeData::try_from(challenge_data.as_slice()).unwrap();
+    let request = Request {
+        id: RequestId(vec![1]),
+        body: RequestBody::Ping { enr_seq: 1 },
+    };
+    let (handshake, _) = Session::encrypt_with_header(
+        &enr.into(),
+        arc_rw!(attacker_key),
+        Some(attacker_enr),
+        &victim_id,
+        protocol_identity,
+        &challenge_data,
+        &request.encode(),
+    )
+    .unwrap();
+    attacker_socket
+        .send_to(&handshake.encode(&node_id), socket_addr)
+        .await
+        .unwrap();
+
+    // The handshake is ignored: the victim is not reported, and the request is not handled.
+    let events = async {
+        while let Some(event) = handler_recv.recv().await {
+            match event {
+                HandlerOut::UnverifiableEnr { .. }
+                | HandlerOut::Established(..)
+                | HandlerOut::Request(..) => panic!("Unexpected event: {event:?}"),
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        _ = events => {}
+        _ = sleep(Duration::from_millis(500)) => {}
+    }
+}
