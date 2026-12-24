@@ -91,6 +91,8 @@ async fn build_service_with(
     let (_exit_send, exit) = oneshot::channel();
 
     let connectivity_state = ConnectivityState::new(config.auto_nat_listen_duration);
+    let startup_enr_udp4 = local_enr.read().udp4();
+    let startup_enr_udp6 = local_enr.read().udp6();
 
     Service {
         local_enr,
@@ -110,6 +112,8 @@ async fn build_service_with(
         config,
         ip_mode,
         connectivity_state,
+        startup_enr_udp4,
+        startup_enr_udp6,
     }
 }
 
@@ -161,6 +165,8 @@ fn build_service_for_ip_vote(
         None,
         None,
     )));
+    let startup_enr_udp4 = local_enr.read().udp4();
+    let startup_enr_udp6 = local_enr.read().udp6();
 
     Service {
         local_enr,
@@ -180,6 +186,8 @@ fn build_service_for_ip_vote(
         config,
         ip_mode,
         connectivity_state: ConnectivityState::new(None),
+        startup_enr_udp4,
+        startup_enr_udp6,
     }
 }
 
@@ -222,6 +230,8 @@ fn build_non_handler_service(
     let (_exit_send, exit) = oneshot::channel();
 
     let connectivity_state = ConnectivityState::new(config.auto_nat_listen_duration);
+    let startup_enr_udp4 = local_enr.read().udp4();
+    let startup_enr_udp6 = local_enr.read().udp6();
 
     let service = Service {
         local_enr,
@@ -241,6 +251,8 @@ fn build_non_handler_service(
         config,
         ip_mode: IpMode::DualStack,
         connectivity_state,
+        startup_enr_udp4,
+        startup_enr_udp6,
     };
     (service, handler_recv_fake, handler_send_fake)
 }
@@ -699,7 +711,7 @@ async fn test_connectivity_metrics_updated_on_incoming_connections_ipv6() {
 }
 
 #[test]
-fn test_discovery_udp_port_prefers_enr_then_listen() {
+fn test_discovery_udp_port_prefers_startup_enr_port() {
     init();
 
     let enr_key = CombinedKey::generate_secp256k1();
@@ -727,7 +739,7 @@ fn test_discovery_udp_port_prefers_enr_then_listen() {
         .remove_udp_socket(&service.enr_key.read())
         .unwrap();
 
-    assert_eq!(service.discovery_udp_port(false), Some(9020));
+    assert_eq!(service.discovery_udp_port(false), Some(9010));
 }
 
 #[test]
@@ -745,7 +757,7 @@ fn test_ip_only_majority_updates_enr_with_enr_port() {
         Arc::new(RwLock::new(enr_key)),
         ListenConfig::Ipv4 {
             ip: Ipv4Addr::UNSPECIFIED,
-            port: 9010,
+            port: 9020,
         },
         IpMode::Ip4,
         2,
@@ -782,7 +794,7 @@ fn test_ip_only_majority_updates_enr_with_enr_port() {
 }
 
 #[test]
-fn test_ip_only_majority_after_udp_removed_uses_listen_port() {
+fn test_ip_only_majority_after_udp_removed_keeps_startup_enr_port() {
     init();
 
     let enr_key = CombinedKey::generate_secp256k1();
@@ -833,7 +845,7 @@ fn test_ip_only_majority_after_udp_removed_uses_listen_port() {
 
     let updated = service.local_enr.read().clone();
     assert_eq!(updated.ip4(), Some(public_ip));
-    assert_eq!(updated.udp4(), Some(9030));
+    assert_eq!(updated.udp4(), Some(9010));
 }
 
 #[test]
@@ -899,7 +911,7 @@ fn test_ip_only_majority_updates_enr_with_enr_port_ipv6() {
         Arc::new(RwLock::new(enr_key)),
         ListenConfig::Ipv6 {
             ip: Ipv6Addr::UNSPECIFIED,
-            port: 9010,
+            port: 9020,
         },
         IpMode::Ip6,
         2,
@@ -929,4 +941,115 @@ fn test_ip_only_majority_updates_enr_with_enr_port_ipv6() {
     let updated = service.local_enr.read().clone();
     assert_eq!(updated.ip6(), Some(public_ip));
     assert_eq!(updated.udp6(), Some(9010));
+}
+
+fn insert_connected_peer_and_vote_v4(
+    service: &mut Service,
+    peer_ip: Ipv4Addr,
+    observed: SocketAddr,
+) {
+    let peer_key = CombinedKey::generate_secp256k1();
+    let peer_enr = Enr::builder()
+        .ip4(peer_ip)
+        .udp4(9000)
+        .build(&peer_key)
+        .unwrap();
+    let key = kbucket::Key::from(peer_enr.node_id());
+    if let kbucket::Entry::Absent(entry) = service.kbuckets.write().entry(&key) {
+        assert!(matches!(
+            entry.insert(peer_enr.clone(), _connected_state()),
+            BucketInsertResult::Inserted | BucketInsertResult::Pending { .. }
+        ));
+    }
+    service.handle_ip_vote_from_pong(peer_enr.node_id(), observed);
+}
+
+#[test]
+fn test_ip_only_majority_restores_startup_port_after_socket_majority() {
+    init();
+
+    let enr_key = CombinedKey::generate_secp256k1();
+    let enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(9010)
+        .build(&enr_key)
+        .unwrap();
+    let mut service = build_service_for_ip_vote(
+        Arc::new(RwLock::new(enr)),
+        Arc::new(RwLock::new(enr_key)),
+        ListenConfig::Ipv4 {
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 9020,
+        },
+        IpMode::Ip4,
+        2,
+    );
+
+    let public_ip: Ipv4Addr = "192.0.2.1".parse().unwrap();
+    for i in 0..3 {
+        insert_connected_peer_and_vote_v4(
+            &mut service,
+            Ipv4Addr::new(10, 0, 3, i + 1),
+            SocketAddr::from((public_ip, 7777)),
+        );
+    }
+
+    let after_socket_majority = service.local_enr.read().clone();
+    assert_eq!(after_socket_majority.ip4(), Some(public_ip));
+    assert_eq!(after_socket_majority.udp4(), Some(7777));
+
+    // 3 votes on 7777 vs 1 on 7778 still leaves a clear socket majority.
+    insert_connected_peer_and_vote_v4(
+        &mut service,
+        Ipv4Addr::new(10, 0, 3, 4),
+        SocketAddr::from((public_ip, 7778)),
+    );
+    assert_eq!(service.local_enr.read().udp4(), Some(7777));
+
+    // 3 vs 2 leaves no clear socket majority, so the result becomes IP-only
+    // and the startup ENR port is restored.
+    insert_connected_peer_and_vote_v4(
+        &mut service,
+        Ipv4Addr::new(10, 0, 3, 5),
+        SocketAddr::from((public_ip, 7778)),
+    );
+
+    let updated = service.local_enr.read().clone();
+    assert_eq!(updated.ip4(), Some(public_ip));
+    assert_eq!(updated.udp4(), Some(9010));
+}
+
+#[test]
+fn test_ip_only_majority_without_startup_udp_uses_listen_port() {
+    init();
+
+    let enr_key = CombinedKey::generate_secp256k1();
+    let enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .build(&enr_key)
+        .unwrap();
+    assert!(enr.udp4().is_none());
+    let mut service = build_service_for_ip_vote(
+        Arc::new(RwLock::new(enr)),
+        Arc::new(RwLock::new(enr_key)),
+        ListenConfig::Ipv4 {
+            ip: Ipv4Addr::UNSPECIFIED,
+            port: 9030,
+        },
+        IpMode::Ip4,
+        2,
+    );
+
+    let public_ip: Ipv4Addr = "198.51.100.1".parse().unwrap();
+    for i in 0..2 {
+        insert_connected_peer_and_vote_v4(
+            &mut service,
+            Ipv4Addr::new(10, 0, 4, i + 1),
+            SocketAddr::from((public_ip, 51000 + i as u16)),
+        );
+    }
+
+    let updated = service.local_enr.read().clone();
+    assert_eq!(updated.ip4(), Some(public_ip));
+    assert_eq!(updated.udp4(), Some(9030));
 }

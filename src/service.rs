@@ -211,6 +211,10 @@ pub(crate) struct Service {
     /// contactable or not. This decides if we should update our ENR or set it to None, if we are
     /// not contactable.
     connectivity_state: ConnectivityState,
+    /// The IPv4 UDP port from the local ENR at service start.
+    startup_enr_udp4: Option<u16>,
+    /// The IPv6 UDP port from the local ENR at service start.
+    startup_enr_udp6: Option<u16>,
 }
 
 /// Active RPC request awaiting a response from the handler.
@@ -296,6 +300,8 @@ impl Service {
         let (exit_send, exit) = oneshot::channel();
 
         let connectivity_state = ConnectivityState::new(config.auto_nat_listen_duration);
+        let startup_enr_udp4 = local_enr.read().udp4();
+        let startup_enr_udp6 = local_enr.read().udp6();
 
         config
             .executor
@@ -320,6 +326,8 @@ impl Service {
                     config: config.clone(),
                     ip_mode,
                     connectivity_state,
+                    startup_enr_udp4,
+                    startup_enr_udp6,
                 };
 
                 info!(mode = ?service.ip_mode, "Discv5 Service started");
@@ -880,13 +888,14 @@ impl Service {
         }
     }
 
-    /// UDP port to advertise with an IP-only majority: ENR UDP port if set, else the listen port.
+    /// UDP port to advertise with an IP-only majority: startup ENR UDP port if set, else the listen
+    /// port.
     fn discovery_udp_port(&self, is_ipv6: bool) -> Option<u16> {
         if is_ipv6 {
-            if let Some(port) = self.local_enr.read().udp6() {
+            if let Some(port) = self.startup_enr_udp6 {
                 return Some(port);
             }
-        } else if let Some(port) = self.local_enr.read().udp4() {
+        } else if let Some(port) = self.startup_enr_udp4 {
             return Some(port);
         }
 

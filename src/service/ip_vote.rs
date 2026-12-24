@@ -7,10 +7,10 @@
 //! Therefore the majority function works as follows:
 //! - Keep track of all votes within a defined time period (vote_duration)
 //! - Prefer a clear majority on the full IP:port when one exists
-//! - Otherwise fall back to a clear majority on the IP alone. Competing ports for the same IP do
-//!   not block an IP-only result; the caller must pair that IP with a locally known UDP port
-//! - A candidate wins only if it meets `minimum_threshold` and no runner-up is within
-//!   CLEAR_MAJORITY_PERCENTAGE of it (prevents flip-flopping between competing values)
+//! - Otherwise, if the IP has a clear majority, return that IP. Competing ports for the same IP
+//!   do not prevent this; competing IPs still produce no majority
+//! - A candidate is a clear majority only if it meets `minimum_threshold` and no runner-up is
+//!   within CLEAR_MAJORITY_PERCENTAGE of it
 
 use enr::NodeId;
 use fnv::FnvHashMap;
@@ -504,7 +504,7 @@ mod tests {
             }
         }
 
-        /// Property: Adding the same vote multiple times should be idempotent.
+        /// Property: Adding the same vote multiple times should be idempotent
         fn prop_same_vote_idempotent(port: u16) -> bool {
             let mut vote_system = IpVote::new(2, Duration::from_secs(10));
             let ip = "192.168.1.1".parse().unwrap();
@@ -537,7 +537,7 @@ mod tests {
             )
         }
 
-        /// Property: Competing ports within the margin yield IpOnly for a shared IP.
+        /// Property: Competing ports within the margin yield IpOnly if the shared IP meets the threshold, else None.
         fn prop_competition_within_margin_no_socket_winner(threshold: u8, first_votes: u8, second_votes: u8) -> TestResult {
             let threshold = threshold.max(2) as usize;
             let first_votes = first_votes.max(1) as usize;
@@ -626,7 +626,7 @@ mod tests {
         let socket1 = SocketAddrV4::new(ip, 8080);
         let socket2 = SocketAddrV4::new(ip, 8081);
 
-        // 10 vs 8 is within CLEAR_MAJORITY_PERCENTAGE: no Socket winner.
+        // 10 vs 8 is within CLEAR_MAJORITY_PERCENTAGE, so the result is IP-only.
         for _ in 0..10 {
             votes.insert(NodeId::random(), socket1);
         }
