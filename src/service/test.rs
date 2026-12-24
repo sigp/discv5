@@ -440,16 +440,18 @@ async fn test_handling_concurrent_responses() {
     assert!(service.active_nodes_responses.is_empty());
 }
 
+/// Generates a random unicast address.
 fn generate_rand_ipv4() -> Ipv4Addr {
-    let a: u8 = rand::random();
+    let a = 1 + rand::random::<u8>() % 223;
     let b: u8 = rand::random();
     let c: u8 = rand::random();
     let d: u8 = rand::random();
     Ipv4Addr::new(a, b, c, d)
 }
 
+/// Generates a random global unicast address (2000::/3).
 fn generate_rand_ipv6() -> Ipv6Addr {
-    let a: u16 = rand::random();
+    let a = 0x2000 | (rand::random::<u16>() & 0x1fff);
     let b: u16 = rand::random();
     let c: u16 = rand::random();
     let d: u16 = rand::random();

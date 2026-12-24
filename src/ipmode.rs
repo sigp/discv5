@@ -52,32 +52,36 @@ impl IpMode {
         /// transmitted in the ENR. Here we choose to enforce canonical addresses since
         /// it simplifies the logic of matching socket_addr verification. For this we prevent
         /// communications with Ipv4 addresses advertised in the Ipv6 field.
+        ///
+        /// The unspecified address and multicast addresses do not identify a node either. An ENR
+        /// advertising one of these must not make us send packets to ourselves or to every node
+        /// on our link.
         fn canonical_ipv6_enr_addr(enr: &Enr) -> Option<std::net::SocketAddrV6> {
-            enr.udp6_socket()
-                .filter(|socket_addr| !to_ipv4_mapped(socket_addr.ip()).is_some())
+            enr.udp6_socket().filter(|socket_addr| {
+                let ip = socket_addr.ip();
+                ip.to_ipv4_mapped().is_none() && !ip.is_unspecified() && !ip.is_multicast()
+            })
+        }
+
+        /// The unspecified address, the broadcast address and multicast addresses do not identify
+        /// a node, see above.
+        fn unicast_ipv4_enr_addr(enr: &Enr) -> Option<std::net::SocketAddrV4> {
+            enr.udp4_socket().filter(|socket_addr| {
+                let ip = socket_addr.ip();
+                !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
+            })
         }
 
         match self {
-            Ip4 => enr.udp4_socket().map(SocketAddr::V4),
+            Ip4 => unicast_ipv4_enr_addr(enr).map(SocketAddr::V4),
             Ip6 => canonical_ipv6_enr_addr(enr).map(SocketAddr::V6),
             DualStack => {
                 canonical_ipv6_enr_addr(enr)
                     .map(SocketAddr::V6)
                     // NOTE: general consensus is that ipv6 addresses should be preferred.
-                    .or_else(|| enr.udp4_socket().map(SocketAddr::V4))
+                    .or_else(|| unicast_ipv4_enr_addr(enr).map(SocketAddr::V4))
             }
         }
-    }
-}
-
-/// Copied from the standard library. See <https://github.com/rust-lang/rust/issues/27709>
-/// The current code is behind the `ip` feature.
-pub const fn to_ipv4_mapped(ip: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
-    match ip.octets() {
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => {
-            Some(std::net::Ipv4Addr::new(a, b, c, d))
-        }
-        _ => None,
     }
 }
 
@@ -237,8 +241,56 @@ mod tests {
         TestCase::new("Dual stack enr is contactable by dual stack node")
             .enr_ip6(Ipv6Addr::LOCALHOST)
             .enr_ip4(Ipv4Addr::LOCALHOST)
-            .ip_mode(Ip6)
+            .ip_mode(DualStack)
             .expect_ip6(Ipv6Addr::LOCALHOST)
             .test();
+    }
+
+    #[test]
+    fn non_contactable_ipv6_addresses() {
+        let non_contactable = [
+            ("Ipv4 mapped", Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
+            ("Unspecified", Ipv6Addr::UNSPECIFIED),
+            ("Multicast", "ff02::1".parse().unwrap()),
+        ];
+
+        for (kind, ip6) in non_contactable {
+            TestCase::new(kind).enr_ip6(ip6).ip_mode(Ip6).test();
+
+            TestCase::new(kind).enr_ip6(ip6).ip_mode(DualStack).test();
+
+            // The Ipv4 address is used instead if there is one.
+            TestCase::new(kind)
+                .enr_ip6(ip6)
+                .enr_ip4(Ipv4Addr::LOCALHOST)
+                .ip_mode(DualStack)
+                .expect_ip4(Ipv4Addr::LOCALHOST)
+                .test();
+        }
+    }
+
+    #[test]
+    fn non_contactable_ipv4_addresses() {
+        let non_contactable = [
+            ("Unspecified", Ipv4Addr::UNSPECIFIED),
+            ("Broadcast", Ipv4Addr::BROADCAST),
+            // All hosts on the link.
+            ("Multicast", Ipv4Addr::new(224, 0, 0, 1)),
+            ("Multicast", Ipv4Addr::new(239, 255, 255, 255)),
+        ];
+
+        for (kind, ip4) in non_contactable {
+            TestCase::new(kind).enr_ip4(ip4).ip_mode(Ip4).test();
+
+            TestCase::new(kind).enr_ip4(ip4).ip_mode(DualStack).test();
+
+            // The Ipv6 address is used if there is one.
+            TestCase::new(kind)
+                .enr_ip4(ip4)
+                .enr_ip6(Ipv6Addr::LOCALHOST)
+                .ip_mode(DualStack)
+                .expect_ip6(Ipv6Addr::LOCALHOST)
+                .test();
+        }
     }
 }
