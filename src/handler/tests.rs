@@ -829,6 +829,7 @@ async fn test_replay_active_requests() {
             handler_out => panic!("Unexpected message: {:?}", handler_out),
         }
 
+        let mut session_reestablished = false;
         loop {
             match sender_recv.recv().await {
                 Some(HandlerOut::Response(_, response)) => {
@@ -837,10 +838,20 @@ async fn test_replay_active_requests() {
                     if response_count == messages_to_send {
                         // Notify the handlers that the message exchange has been completed.
                         assert!(expected_request_ids.is_empty());
+                        // The receiver's session expired, so the session was re-established.
+                        assert!(session_reestablished);
+
                         sender_exit.send(()).unwrap();
                         receiver_exit.send(()).unwrap();
                         return;
                     }
+                }
+                // The receiver no longer had a valid session and answered our request with a
+                // WHOAREYOU, which re-establishes the session.
+                Some(HandlerOut::Established(_, _, direction)) => {
+                    assert_eq!(direction, ConnectionDirection::Incoming);
+                    assert!(!session_reestablished);
+                    session_reestablished = true;
                 }
                 _ => continue,
             };
@@ -848,13 +859,32 @@ async fn test_replay_active_requests() {
     };
 
     let receiver_ops = async move {
+        let sender_address = NodeAddress {
+            socket_addr: sender_enr.udp4_socket().unwrap().into(),
+            node_id: sender_enr.node_id(),
+        };
         let mut message_count = 0usize;
+        let mut established_count = 0usize;
+        let mut session_expired = false;
         loop {
             match receiver_recv.recv().await {
                 Some(HandlerOut::WhoAreYou(wru_ref)) => {
                     receiver_send
                         .send(HandlerIn::WhoAreYou(wru_ref, Some(sender_enr.clone())))
                         .unwrap();
+                }
+                Some(HandlerOut::Established(_, _, _)) => {
+                    established_count += 1;
+                    // The expiry of the old session must be reported before the new session is
+                    // reported as established. Otherwise the application sees the expiry last
+                    // and concludes that there is no session.
+                    assert_eq!(session_expired, established_count == 2);
+                }
+                Some(HandlerOut::ExpiredSessions(expired_sessions)) => {
+                    assert_eq!(expired_sessions, vec![sender_address.clone()]);
+                    assert!(!session_expired);
+                    assert_eq!(established_count, 1);
+                    session_expired = true;
                 }
                 Some(HandlerOut::Request(addr, request)) => {
                     assert!(matches!(request.body, RequestBody::Ping { .. }));
@@ -871,6 +901,8 @@ async fn test_replay_active_requests() {
                         .unwrap();
                     message_count += 1;
                     if message_count == messages_to_send {
+                        assert!(session_expired);
+                        assert_eq!(established_count, 2);
                         return;
                     }
                 }
@@ -1202,6 +1234,91 @@ async fn test_invalid_challenge_signature_does_not_reset_expiry() {
     assert!(expired, "challenge expiry was reset by invalid signatures");
     assert!(handler.active_challenges.is_empty());
     assert!(handler.filter_expected_responses.read().is_empty());
+}
+
+// Tests that the expiry of a session is reported before the session that replaces it is reported
+// as established, when we are the node that initiates the new handshake.
+#[tokio::test]
+async fn test_expired_session_reported_before_outgoing_session_established() {
+    init();
+
+    let ip = Ipv4Addr::LOCALHOST;
+    let key = CombinedKey::generate_secp256k1();
+    let local_enr = Enr::builder().ip4(ip).udp4(0).build(&key).unwrap();
+    let session_timeout = Duration::from_millis(100);
+    let config = ConfigBuilder::new(ListenConfig::Ipv4 { ip, port: 0 })
+        .session_timeout(session_timeout)
+        .build();
+    let (_exit, _send, mut recv, mut handler) = build_handler(local_enr, key, config).await;
+
+    let remote_key = CombinedKey::generate_secp256k1();
+    let remote_enr = Enr::builder()
+        .ip4(ip)
+        .udp4(5012)
+        .build(&remote_key)
+        .unwrap();
+    let node_address = NodeAddress {
+        socket_addr: (ip, 5012).into(),
+        node_id: remote_enr.node_id(),
+    };
+
+    // Sends a request that initiates a session, then handles the WHOAREYOU the remote would
+    // answer with, which establishes the session.
+    async fn handshake(
+        handler: &mut Handler,
+        remote_enr: &Enr,
+        node_address: &NodeAddress,
+        id: u8,
+    ) {
+        handler
+            .send_request(
+                remote_enr.clone().into(),
+                HandlerReqId::External(RequestId(vec![id])),
+                RequestBody::Ping { enr_seq: 1 },
+            )
+            .await
+            .unwrap();
+        let request_nonce = *handler
+            .active_requests
+            .get(node_address)
+            .unwrap()
+            .iter()
+            .find(|request_call| request_call.initiating_session())
+            .expect("The request must initiate a session")
+            .packet()
+            .message_nonce();
+
+        let whoareyou =
+            Packet::new_whoareyou(request_nonce, rand::random(), handler.protocol_identity, 1);
+        let challenge_data = ChallengeData::try_from(whoareyou.authenticated_data().as_slice())
+            .expect("Must be the correct challenge size");
+        handler
+            .handle_challenge(node_address.socket_addr, request_nonce, 1, challenge_data)
+            .await;
+    }
+
+    handshake(&mut handler, &remote_enr, &node_address, 1).await;
+    assert!(matches!(
+        recv.try_recv(),
+        Ok(HandlerOut::Established(_, _, ConnectionDirection::Outgoing))
+    ));
+    assert!(recv.try_recv().is_err());
+
+    // Let the session expire. The next request finds no session and initiates a new one.
+    sleep(session_timeout.add(Duration::from_millis(50))).await;
+    handshake(&mut handler, &remote_enr, &node_address, 2).await;
+
+    match recv.try_recv() {
+        Ok(HandlerOut::ExpiredSessions(expired_sessions)) => {
+            assert_eq!(expired_sessions, vec![node_address]);
+        }
+        handler_out => panic!("Unexpected message: {:?}", handler_out),
+    }
+    assert!(matches!(
+        recv.try_recv(),
+        Ok(HandlerOut::Established(_, _, ConnectionDirection::Outgoing))
+    ));
+    assert!(recv.try_recv().is_err());
 }
 
 /// Tests that a handshake only establishes a session if it is signed by the key of the node it
