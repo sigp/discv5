@@ -36,20 +36,31 @@ impl<K: Clone + Eq + Hash, V> LruTimeCache<K, V> {
         }
     }
 
-    /// Retrieves a reference to the value stored under `key`, or `None` if the key doesn't exist.
+    /// Retrieves a reference to the value stored under `key`, or `None` if the key doesn't exist
+    /// or its entry has expired. Also updates the time of a returned entry.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.get_mut(key).map(|value| &*value)
     }
 
-    /// Retrieves a mutable reference to the value stored under `key`, or `None` if the key doesn't exist.
+    /// Retrieves a mutable reference to the value stored under `key`, or `None` if the key doesn't
+    /// exist or its entry has expired. Also updates the time of a returned entry.
+    ///
+    /// An expired entry is not removed here. It stays in the cache until
+    /// `remove_expired_values` is called.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let now = Instant::now();
 
         match self.map.raw_entry_mut().from_key(key) {
             hashlink::linked_hash_map::RawEntryMut::Occupied(mut occupied) => {
-                occupied.get_mut().1 = now;
-                occupied.to_back();
-                Some(&mut occupied.into_mut().0)
+                if occupied.get().1 + self.ttl < now {
+                    // The entry has expired, so treat it as absent. We leave it in the map so
+                    // that `remove_expired_values` still returns its key.
+                    None
+                } else {
+                    occupied.get_mut().1 = now;
+                    occupied.to_back();
+                    Some(&mut occupied.into_mut().0)
+                }
             }
             hashlink::linked_hash_map::RawEntryMut::Vacant(_) => None,
         }
@@ -70,7 +81,8 @@ impl<K: Clone + Eq + Hash, V> LruTimeCache<K, V> {
         None
     }
 
-    /// Returns the size of the cache, i.e. the number of cached non-expired key-value pairs.
+    /// Returns the size of the cache, i.e. the number of cached key-value pairs. This includes
+    /// expired entries that have not been removed by `remove_expired_values` yet.
     pub fn len(&mut self) -> usize {
         self.map.len()
     }
@@ -207,6 +219,21 @@ mod tests {
             sleep(TTL);
             cache.remove_expired_values();
             assert_eq!(None, cache.get(&1));
+        }
+
+        #[test]
+        fn get_mut_returns_none_when_expired() {
+            let mut cache = LruTimeCache::new(TTL, None);
+            let key = 1;
+            cache.insert(key, 10);
+            assert!(cache.get_mut(&key).is_some());
+
+            sleep(TTL + Duration::from_millis(10));
+
+            assert!(cache.get_mut(&key).is_none());
+
+            // The expired entry is still in the cache, and is reported when it is removed.
+            assert_eq!(vec![key], cache.remove_expired_values());
         }
 
         #[test]
