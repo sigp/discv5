@@ -533,6 +533,83 @@ async fn test_ipv6_update_amongst_ipv4_dominated_network() {
     assert_eq!(v6_pings, 10)
 }
 
+// Tests that a PONG only counts as a vote for our external address of the IP version that the
+// peer was contacted on.
+#[tokio::test]
+async fn test_pong_votes_only_count_for_contacted_ip_version() {
+    init();
+
+    let enr_key = CombinedKey::generate_secp256k1();
+    let local_enr = Enr::builder()
+        .ip4(Ipv4Addr::LOCALHOST)
+        .udp4(DEFAULT_UDP_PORT)
+        .build(&enr_key)
+        .unwrap();
+    let local_enr = Arc::new(RwLock::new(local_enr));
+
+    let (mut service, _handler_recv, _handler_send) =
+        build_non_handler_service(local_enr.clone(), Arc::new(RwLock::new(enr_key)), false);
+
+    // Every peer reports the same external IPv6 socket of ours.
+    let reported_socket: SocketAddr = "[2001:db8::1]:9000".parse().unwrap();
+    let pong_from = |service: &mut Service, id: u8, enr: Enr| {
+        let contact = NodeContact::try_from_enr(enr, IpMode::DualStack).unwrap();
+        let node_address = contact.node_address();
+        let id = RequestId(vec![id]);
+        service.active_requests.insert(
+            id.clone(),
+            ActiveRequest {
+                contact,
+                request_body: RequestBody::Ping { enr_seq: 1 },
+                query_id: None,
+                callback: None,
+            },
+        );
+        let response = Response {
+            id,
+            body: ResponseBody::Pong {
+                enr_seq: 1,
+                ip: reported_socket.ip(),
+                port: reported_socket.port().try_into().unwrap(),
+            },
+        };
+        service.handle_rpc_response(node_address, response);
+    };
+
+    // Peers that we have contacted over IPv4 can not know our IPv6 socket.
+    for id in 0..10 {
+        let enr = Enr::builder()
+            .ip4(generate_rand_ipv4())
+            .udp4(DEFAULT_UDP_PORT)
+            .build(&CombinedKey::generate_secp256k1())
+            .unwrap();
+        pong_from(&mut service, id, enr);
+    }
+    assert_eq!(
+        service.ip_votes.as_mut().unwrap().has_minimum_threshold(),
+        (false, false)
+    );
+    assert_eq!(local_enr.read().udp6_socket(), None);
+
+    // Peers that we have contacted over IPv6 do.
+    for id in 10..20 {
+        let enr = Enr::builder()
+            .ip6(generate_rand_ipv6())
+            .udp6(DEFAULT_UDP_PORT)
+            .build(&CombinedKey::generate_secp256k1())
+            .unwrap();
+        pong_from(&mut service, id, enr);
+    }
+    assert_eq!(
+        service.ip_votes.as_mut().unwrap().has_minimum_threshold(),
+        (false, true)
+    );
+    assert_eq!(
+        local_enr.read().udp6_socket().map(SocketAddr::V6),
+        Some(reported_socket)
+    );
+}
+
 // Tests that METRICS.ipv4_contactable is set to true once enough incoming connections are received
 // during an active auto-NAT listen window.
 #[tokio::test]
