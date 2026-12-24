@@ -737,18 +737,10 @@ impl Service {
                     _ => unreachable!(),
                 };
 
-                if let Some(CallbackResponse::Nodes(callback)) = active_request.callback.take() {
-                    if let Err(e) = callback.send(Ok(nodes)) {
-                        warn!(error = ?e, "Failed to send response in callback")
-                    }
-                    return;
-                }
-
                 // Filter out any nodes that are not of the correct distance
                 let peer_key: kbucket::Key<NodeId> = node_id.into();
 
-                // The distances we send are sanitized an ordered.
-                // We never send an ENR request in combination of other requests.
+                // Designated requests can mix distance zero with other distances.
                 if distances_requested.len() == 1 && distances_requested[0] == 0 {
                     // we requested an ENR update
                     if nodes.len() > 1 {
@@ -763,10 +755,9 @@ impl Service {
                 } else {
                     let before_len = nodes.len();
                     nodes.retain(|enr| {
-                        peer_key
-                            .log2_distance(&enr.node_id().into())
-                            .map(|distance| distances_requested.contains(&distance))
-                            .unwrap_or_else(|| false)
+                        // The responding peer has distance zero from itself.
+                        let distance = peer_key.log2_distance(&enr.node_id().into()).unwrap_or(0);
+                        distances_requested.contains(&distance)
                     });
 
                     if nodes.len() < before_len {
@@ -823,6 +814,15 @@ impl Service {
                 // will be ignored.
                 // ensure any mapping is removed in this rare case
                 self.active_nodes_responses.remove(&id);
+
+                // A request the user made of one peer hands its nodes back to the user, once
+                // every response has arrived and the nodes are filtered as for a query.
+                if let Some(CallbackResponse::Nodes(callback)) = active_request.callback.take() {
+                    if let Err(e) = callback.send(Ok(nodes)) {
+                        warn!(error = ?e, "Failed to send response in callback")
+                    }
+                    return;
+                }
 
                 self.discovered(&node_id, nodes, active_request.query_id);
             }
@@ -1526,9 +1526,26 @@ impl Service {
             // support a request error.
             match active_request.callback {
                 Some(CallbackResponse::Nodes(callback)) => {
+                    // As for a query, nodes already received from a multi-packet response are
+                    // returned rather than dropped.
+                    let result = match self
+                        .active_nodes_responses
+                        .remove(&id)
+                        .map(|response| response.received_nodes)
+                        .filter(|nodes| !nodes.is_empty())
+                    {
+                        Some(nodes) => {
+                            let node_id = active_request.contact.node_id();
+                            let addr = active_request.contact.socket_addr();
+                            let received = nodes.len();
+                            warn!(%node_id, %addr, %error, %received, "FINDNODE request failed with partial results");
+                            Ok(nodes)
+                        }
+                        None => Err(error),
+                    };
                     callback
-                        .send(Err(error))
-                        .unwrap_or_else(|_| debug!("Couldn't send Nodes error response to user"));
+                        .send(result)
+                        .unwrap_or_else(|_| debug!("Couldn't send Nodes response to user"));
                     return;
                 }
                 Some(CallbackResponse::Talk(callback)) => {
